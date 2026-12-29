@@ -25,6 +25,10 @@ public final class PhoneServer {
         UUID other(UUID me) { return me.equals(caller) ? callee : caller; }
     }
 
+    private static final class Match {
+        String game; UUID a, b; Board board; boolean accepted;
+    }
+    private static final Map<String, Match> MATCHES = new LinkedHashMap<>();
     private static final Map<UUID, Call> CALLS = new HashMap<>();
     private static final Set<UUID> UNLOCKED = new HashSet<>();
     /** player -> the phone they have open */
@@ -33,7 +37,7 @@ public final class PhoneServer {
     private static final Map<UUID, Integer> FAILS = new HashMap<>();
     private static final Map<UUID, Long> WAIT = new HashMap<>();
 
-    static void reset() { CALLS.clear(); UNLOCKED.clear(); ACTIVE.clear(); FAILS.clear(); WAIT.clear(); }
+    static void reset() { MATCHES.clear(); CALLS.clear(); UNLOCKED.clear(); ACTIVE.clear(); FAILS.clear(); WAIT.clear(); }
 
     static void logout(Player p) {
         if (p instanceof ServerPlayer sp) hangUp(sp);
@@ -224,6 +228,7 @@ public final class PhoneServer {
             }
             s.put("online", online);
             s.put("friends", friends(p.server, d, me));
+            extras(d, me, s);
             d.expireStories();
             ListTag stories = d.stories.copy();
             for (int i = 0; i < stories.size(); i++) {
@@ -316,9 +321,10 @@ public final class PhoneServer {
             case "wallpaperPhoto" -> { if (owns(u, "photos", in.getString("image"))) u.putString("wallpaperImage", in.getString("image")); }
             case "install" -> {
                 String app = in.getString("app");
-                if (List.of("snake", "2048", "tictactoe", "blink", "gram").contains(app) && !u.getString("apps").contains(app))
+                if (List.of("snake", "2048", "tictactoe", "blink", "gram", "chess", "checkers", "connect4").contains(app) && !u.getString("apps").contains(app))
                     u.putString("apps", u.getString("apps") + app + ",");
             }
+            case "uninstall" -> u.putString("apps", u.getString("apps").replace(in.getString("app") + ",", ""));
             case "pay" -> pay(p, u, in.getString("carrier"));
             case "number" -> {
                 String number = in.getString("number");
@@ -456,6 +462,39 @@ public final class PhoneServer {
                 d.user(to).put("unread", unread);
                 notify(server, to, "Blink", name + ": " + text);
             }
+            case "newChat" -> newChat(p, d, u, me, in);
+            case "message" -> message(p, d, u, me, in);
+            case "invite" -> {
+                UUID to = in.getUUID("to");
+                String game = in.getString("game");
+                if (to.equals(me) || !List.of("chess", "checkers", "connect4", "tictactoe").contains(game)
+                        || !d.users.contains(to.toString())) return;
+                for (Match m : MATCHES.values())
+                    if (m.game.equals(game) && ((m.a.equals(me) && m.b.equals(to)) || (m.a.equals(to) && m.b.equals(me)))) return;
+                Match m = new Match();
+                m.game = game; m.a = me; m.b = to; m.board = new Board(game);
+                MATCHES.put(UUID.randomUUID().toString(), m);
+                notify(server, to, "Games", name + " invited you to " + game);
+            }
+            case "accept", "move", "resign" -> {
+                Match m = MATCHES.get(in.getString("match"));
+                if (m == null || (!m.a.equals(me) && !m.b.equals(me))) return;
+                UUID other = m.a.equals(me) ? m.b : m.a;
+                if (kind.equals("resign")) {
+                    MATCHES.remove(in.getString("match"));
+                    notify(server, other, "Games", name + " left the game");
+                } else if (kind.equals("accept")) {
+                    if (!m.b.equals(me)) return;
+                    m.accepted = true;
+                    notify(server, other, "Games", name + " accepted your invite");
+                } else {
+                    int move = in.getInt("move");
+                    if (!m.accepted || m.board.turn != (m.a.equals(me) ? 0 : 1) || m.board.winner() >= 0
+                            || !m.board.moves().contains(move)) return;
+                    m.board.apply(move);
+                    notify(server, other, "Games", name + " moved in " + m.game);
+                }
+            }
             case "openChat" -> u.getCompound("unread").remove(in.getUUID("to").toString());
             case "call" -> {
                 if (!active(server, u) || u.getString("number").isEmpty()) {
@@ -470,6 +509,105 @@ public final class PhoneServer {
         }
         d.setDirty();
         sendState(p, false);
+    }
+
+    private static void extras(PhoneData d, UUID me, CompoundTag s) {
+        ListTag people = new ListTag();
+        for (String key : d.users.getAllKeys()) {
+            CompoundTag o = d.users.getCompound(key);
+            if (key.equals(me.toString()) || o.getString("name").isEmpty()) continue;
+            CompoundTag t = new CompoundTag();
+            t.putUUID("id", UUID.fromString(key));
+            t.putString("name", o.getString("name"));
+            t.putString("number", o.getString("number"));
+            people.add(t);
+        }
+        s.put("people", people);
+        ListTag chats = new ListTag();
+        for (int i = 0; i < d.chats.size(); i++) {
+            CompoundTag chat = d.chats.getCompound(i);
+            CompoundTag members = chat.getCompound("members");
+            if (!members.contains(me.toString())) continue;
+            CompoundTag t = new CompoundTag();
+            List<String> names = new ArrayList<>();
+            for (String key : members.getAllKeys()) {
+                if (key.equals(me.toString())) continue;
+                names.add(d.users.getCompound(key).getString("name"));
+                if (members.size() == 2) t.putString("number", d.users.getCompound(key).getString("number"));
+            }
+            t.putString("id", chat.getString("id"));
+            t.putString("title", String.join(", ", names));
+            t.putBoolean("group", members.size() > 2);
+            ListTag msgs = PhoneData.list(chat, "msgs").copy();
+            for (int k = 0; k < msgs.size(); k++)
+                msgs.getCompound(k).putBoolean("mine", msgs.getCompound(k).getUUID("fromId").equals(me));
+            t.put("msgs", msgs);
+            chats.add(t);
+        }
+        s.put("chats", chats);
+        ListTag matches = new ListTag();
+        MATCHES.forEach((id, m) -> {
+            if (!m.a.equals(me) && !m.b.equals(me)) return;
+            CompoundTag t = new CompoundTag();
+            t.putString("match", id);
+            t.putString("game", m.game);
+            t.putString("board", m.board.save());
+            t.putInt("side", m.a.equals(me) ? 0 : 1);
+            t.putBoolean("accepted", m.accepted);
+            t.putString("name", d.user(m.a.equals(me) ? m.b : m.a).getString("name"));
+            matches.add(t);
+        });
+        s.put("matches", matches);
+    }
+
+    private static boolean service(ServerPlayer p, CompoundTag u) {
+        if (active(p.server, u) && !u.getString("number").isEmpty()) return true;
+        alert(p, "Messages", "Get a plan and number first");
+        return false;
+    }
+
+    private static void newChat(ServerPlayer p, PhoneData d, CompoundTag u, UUID me, CompoundTag in) {
+        if (!service(p, u)) return;
+        CompoundTag members = new CompoundTag();
+        members.putBoolean(me.toString(), true);
+        for (String key : in.getCompound("members").getAllKeys())
+            if (members.size() < 8 && d.users.contains(key) && !d.users.getCompound(key).getString("number").isEmpty())
+                members.putBoolean(key, true);
+        if (members.size() < 2) return;
+        String id = null;
+        for (int i = 0; i < d.chats.size(); i++)
+            if (d.chats.getCompound(i).getCompound("members").getAllKeys().equals(members.getAllKeys()))
+                id = d.chats.getCompound(i).getString("id");
+        if (id == null) {
+            if (d.chats.size() >= 200) d.chats.remove(0);
+            CompoundTag chat = new CompoundTag();
+            id = UUID.randomUUID().toString();
+            chat.putString("id", id);
+            chat.put("members", members);
+            d.chats.add(chat);
+        }
+        CompoundTag t = new CompoundTag();
+        t.putString("chat", id);
+        Net.send(p, "openChat", t);
+    }
+
+    private static void message(ServerPlayer p, PhoneData d, CompoundTag u, UUID me, CompoundTag in) {
+        String text = in.getString("text").strip();
+        if (text.isEmpty() || !service(p, u)) return;
+        for (int i = 0; i < d.chats.size(); i++) {
+            CompoundTag chat = d.chats.getCompound(i);
+            CompoundTag members = chat.getCompound("members");
+            if (!chat.getString("id").equals(in.getString("chat")) || !members.contains(me.toString())) continue;
+            CompoundTag msg = new CompoundTag();
+            msg.putUUID("fromId", me);
+            msg.putString("from", u.getString("name"));
+            msg.putString("text", text.length() > 80 ? text.substring(0, 80) : text);
+            ListTag msgs = PhoneData.list(chat, "msgs");
+            msgs.add(msg);
+            while (msgs.size() > 30) msgs.remove(0);
+            for (String key : members.getAllKeys())
+                if (!key.equals(me.toString())) notify(p.server, UUID.fromString(key), u.getString("name"), cut(text));
+        }
     }
 
     private static ListTag friends(MinecraftServer server, PhoneData d, UUID me) {
@@ -573,7 +711,7 @@ public final class PhoneServer {
 
     private static void frame(ServerPlayer p, byte[] png) {
         Call c = CALLS.get(p.getUUID());
-        if (c == null || !c.active || !c.video || !validPng(png)) return;
+        if (c == null || !c.active || !c.video || png.length < 4 || png.length > 12_000 || png[0] != (byte) 0xFF || png[1] != (byte) 0xD8) return;
         ServerPlayer other = p.server.getPlayerList().getPlayer(c.other(p.getUUID()));
         if (other == null) return;
         CompoundTag t = new CompoundTag();

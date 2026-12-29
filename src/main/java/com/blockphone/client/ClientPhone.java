@@ -33,7 +33,11 @@ import net.neoforged.neoforge.common.NeoForge;
 import net.neoforged.neoforge.network.PacketDistributor;
 import org.lwjgl.glfw.GLFW;
 
+import java.awt.image.BufferedImage;
 import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import javax.imageio.ImageIO;
 import java.util.*;
 import java.util.function.Consumer;
 
@@ -65,6 +69,9 @@ public final class ClientPhone {
     private static CameraType oldCamera;
     private static boolean shutter;
     private static long lastFrame;
+    private static TextureTarget video30;
+    private static DynamicTexture remoteTex;
+    private static final int VW = 96, VH = 144;
     private static int ticks;
 
     private static final KeyMapping OPEN = key("open", GLFW.GLFW_KEY_P);
@@ -118,9 +125,10 @@ public final class ClientPhone {
                 if (!callState.equals("active")) remoteFrame = drop(remoteFrame);
             }
             case "frame" -> {
-                if (!callState.equals("active")) return;
-                remoteFrame = drop(remoteFrame);
-                remoteFrame = texture(data.getByteArray("png"));
+                if (callState.equals("active")) showFrame(data.getByteArray("png"));
+            }
+            case "openChat" -> {
+                if (mc.screen instanceof PhoneScreen screen) screen.showChat(data.getString("chat"));
             }
             case "image" -> {
                 ResourceLocation t = texture(data.getByteArray("png"));
@@ -229,22 +237,26 @@ public final class ClientPhone {
 
     /** Copies the middle of the game picture into a small portrait texture on the graphics card. */
     private static void updatePreview() {
-        RenderTarget main = Minecraft.getInstance().getMainRenderTarget();
         if (preview == null) preview = new TextureTarget(PREVIEW_W, PREVIEW_H, false, Minecraft.ON_OSX);
-        int w = Math.min(main.width, main.height * PREVIEW_W / PREVIEW_H);
-        int h = Math.min(main.height, w * PREVIEW_H / PREVIEW_W);
+        blit(preview, PREVIEW_W, PREVIEW_H);
+        previewFrames++;
+    }
+
+    private static void blit(TextureTarget target, int tw, int th) {
+        RenderTarget main = Minecraft.getInstance().getMainRenderTarget();
+        int w = Math.min(main.width, main.height * tw / th);
+        int h = Math.min(main.height, w * th / tw);
         int x = (main.width - w) / 2, y = (main.height - h) / 2;
         GlStateManager._glBindFramebuffer(GL30.GL_READ_FRAMEBUFFER, main.frameBufferId);
-        GlStateManager._glBindFramebuffer(GL30.GL_DRAW_FRAMEBUFFER, preview.frameBufferId);
-        GL30.glBlitFramebuffer(x, y, x + w, y + h, 0, 0, PREVIEW_W, PREVIEW_H, GL30.GL_COLOR_BUFFER_BIT, GL30.GL_LINEAR);
+        GlStateManager._glBindFramebuffer(GL30.GL_DRAW_FRAMEBUFFER, target.frameBufferId);
+        GL30.glBlitFramebuffer(x, y, x + w, y + h, 0, 0, tw, th, GL30.GL_COLOR_BUFFER_BIT, GL30.GL_LINEAR);
         // the game picture can carry junk transparency, so force it solid
-        preview.bindWrite(false);
+        target.bindWrite(false);
         RenderSystem.colorMask(false, false, false, true);
         RenderSystem.clearColor(0, 0, 0, 1);
         RenderSystem.clear(GL30.GL_COLOR_BUFFER_BIT, Minecraft.ON_OSX);
         RenderSystem.colorMask(true, true, true, true);
         main.bindWrite(true);
-        previewFrames++;
     }
 
     /** Runs after the world is drawn and before the HUD, so pictures come out clean. */
@@ -268,16 +280,58 @@ public final class ClientPhone {
             if (then != null) Minecraft.getInstance().tell(() -> then.accept(id));
             return;
         }
-        if (video && callState.equals("active") && System.currentTimeMillis() - lastFrame > 500) {
-            lastFrame = System.currentTimeMillis();
-            byte[] png;
-            try (NativeImage full = Screenshot.takeScreenshot(Minecraft.getInstance().getMainRenderTarget())) {
-                png = shrink(full);
-            }
-            if (png == null) return;
+        long now = System.currentTimeMillis();
+        if (video && callState.equals("active") && now - lastFrame >= 33) {
+            lastFrame = Math.max(now - 33, lastFrame + 33);
+            byte[] jpg = videoFrame();
+            if (jpg == null) return;
             CompoundTag t = new CompoundTag();
-            t.putByteArray("png", png);
+            t.putByteArray("png", jpg);
             send("frame", t);
+        }
+    }
+
+    private static byte[] videoFrame() {
+        if (video30 == null) video30 = new TextureTarget(VW, VH, false, Minecraft.ON_OSX);
+        blit(video30, VW, VH);
+        try (NativeImage img = new NativeImage(VW, VH, false)) {
+            RenderSystem.bindTexture(video30.getColorTextureId());
+            img.downloadTexture(0, true);
+            img.flipY();
+            BufferedImage out = new BufferedImage(VW, VH, BufferedImage.TYPE_INT_RGB);
+            for (int y = 0; y < VH; y++)
+                for (int x = 0; x < VW; x++) {
+                    int p = img.getPixelRGBA(x, y); // stored as ABGR
+                    out.setRGB(x, y, (p & 255) << 16 | (p & 0xFF00) | (p >> 16 & 255));
+                }
+            ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+            ImageIO.setUseCache(false);
+            ImageIO.write(out, "jpg", bytes);
+            return bytes.size() <= 12_000 ? bytes.toByteArray() : null;
+        } catch (IOException ex) {
+            return null;
+        }
+    }
+
+    private static void showFrame(byte[] jpg) {
+        try {
+            ImageIO.setUseCache(false);
+            BufferedImage in = ImageIO.read(new ByteArrayInputStream(jpg));
+            if (in == null || in.getWidth() != VW || in.getHeight() != VH) return;
+            if (remoteFrame == null) {
+                remoteTex = new DynamicTexture(new NativeImage(VW, VH, false));
+                remoteFrame = ResourceLocation.fromNamespaceAndPath("blockphone", "dyn/call");
+                SIZES.put(remoteFrame, new int[]{VW, VH});
+                Minecraft.getInstance().getTextureManager().register(remoteFrame, remoteTex);
+            }
+            for (int y = 0; y < VH; y++)
+                for (int x = 0; x < VW; x++) {
+                    int p = in.getRGB(x, y);
+                    remoteTex.getPixels().setPixelRGBA(x, y, 0xFF000000 | (p & 255) << 16 | (p & 0xFF00) | (p >> 16 & 255));
+                }
+            remoteTex.upload();
+        } catch (IOException ex) {
+            // a bad frame is skipped
         }
     }
 

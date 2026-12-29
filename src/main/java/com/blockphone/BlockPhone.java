@@ -35,7 +35,17 @@ public class BlockPhone {
             COMPONENTS.register("phone_id", () -> DataComponentType.<UUID>builder()
                     .persistent(UUIDUtil.CODEC).networkSynchronized(UUIDUtil.STREAM_CODEC).build());
 
+    public static final DeferredRegister<net.minecraft.world.item.CreativeModeTab> TABS =
+            DeferredRegister.create(Registries.CREATIVE_MODE_TAB, ID);
+    static {
+        TABS.register("phones", () -> net.minecraft.world.item.CreativeModeTab.builder()
+                .title(net.minecraft.network.chat.Component.translatable("itemGroup.blockphone"))
+                .icon(() -> new net.minecraft.world.item.ItemStack(PHONE.get()))
+                .displayItems((params, out) -> out.accept(PHONE.get())).build());
+    }
+
     public BlockPhone(IEventBus modBus) {
+        TABS.register(modBus);
         ITEMS.register(modBus);
         COMPONENTS.register(modBus);
         NeoForge.EVENT_BUS.addListener((ServerTickEvent.Post e) -> PhoneServer.tick(e.getServer()));

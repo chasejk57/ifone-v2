@@ -1,6 +1,12 @@
 package com.blockphone.client;
 
+import com.blockphone.Board;
 import com.mojang.blaze3d.systems.RenderSystem;
+import net.minecraft.core.BlockPos;
+import net.minecraft.network.chat.Style;
+import net.minecraft.world.level.levelgen.Heightmap;
+import java.util.concurrent.CompletableFuture;
+import java.util.function.IntConsumer;
 import net.minecraft.client.gui.GuiGraphics;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.nbt.CompoundTag;
@@ -27,7 +33,9 @@ public class PhoneScreen extends Screen {
             {0xFF1D2B64, 0xFFF8CDDA}, {0xFF0F2027, 0xFF2C5364}, {0xFFFF512F, 0xFFF09819},
             {0xFF134E5E, 0xFF71B280}, {0xFF41295A, 0xFF2F0743}, {0xFF000000, 0xFF434343}};
     private static final String[][] GAMES = {{"snake", "Snake"}, {"2048", "2048"}, {"tictactoe", "XO"}};
-    private static final String[][] APPS = {{"blink", "Blink"}, {"gram", "Blockgram"}, GAMES[0], GAMES[1], GAMES[2]};
+    private static final String[][] APPS = {{"blink", "Blink"}, {"gram", "Blockgram"}, GAMES[0], GAMES[1], GAMES[2],
+            {"chess", "Chess"}, {"checkers", "Checkers"}, {"connect4", "Connect 4"}};
+    private static final String[] LEVELS = {"Super Easy", "Easy", "Medium", "Hard", "Super Hard"};
     private static final int[] FILTERS = {0, 0x40FF8800, 0x400066FF, 0x40FF44AA, 0x80000018};
     private static final String[] FILTER_NAMES = {"None", "Warm", "Cool", "Pink", "Night"};
 
@@ -55,7 +63,13 @@ public class PhoneScreen extends Screen {
     private float drag, down;
     private boolean fromBottom;
     private Hit pressed;
-    private String dial = "";
+    private String dial = "", msgChat = "", matchId = "";
+    private Board board;
+    private CompletableFuture<Integer> thinking;
+    private int level, selected = -1, zoom = 2;
+    private long thinkAt, mapAt;
+    private final int[] map = new int[60 * 90];
+    private final Set<UUID> group = new HashSet<>();
     private CompoundTag seenState;
     private boolean wasLocked = state.getBoolean("locked");
 
@@ -177,6 +191,11 @@ public class PhoneScreen extends Screen {
         closeSnap();
         subPage("");
         dial = "";
+        msgChat = "";
+        board = null;
+        thinking = null;
+        group.clear();
+        mapAt = 0;
         tab = "camera";
         draft = "";
         caption = "";
@@ -193,7 +212,7 @@ public class PhoneScreen extends Screen {
         reset();
         iconX = x;
         iconY = y;
-        boolean isGame = id.equals("snake") || id.equals("2048") || id.equals("tictactoe");
+        boolean isGame = id.equals("snake") || id.equals("2048");
         app = isGame ? "game" : id;
         if (isGame) game = Games.create(id);
         appAt = now();
@@ -409,13 +428,13 @@ public class PhoneScreen extends Screen {
 
     private void home() {
         wallpaper(0, 0, W, H, 18);
-        List<String[]> icons = new ArrayList<>(List.of(new String[]{"photos", "Photos"},
+        List<String[]> icons = new ArrayList<>(List.of(new String[]{"store", "Store"}, new String[]{"map", "Map"}, new String[]{"settings", "Settings"},
                 new String[]{"telus", "Telus"}, new String[]{"bell", "Bell"}, new String[]{"rogers", "Rogers"}));
         for (String[] a : APPS) if (state.getString("apps").contains(a[0])) icons.add(a);
         for (int i = 0; i < icons.size(); i++)
             appIcon(icons.get(i)[0], icons.get(i)[1], 7 + i % 4 * 31, 24 + i / 4 * 36);
         round(4, H - 45, W - 8, 34, 12, 0x60FFFFFF);
-        String[] dock = {"phone", "store", "camera", "settings"};
+        String[] dock = {"phone", "messages", "camera", "photos"};
         for (int i = 0; i < 4; i++) appIcon(dock[i], "", 8 + i * 31, H - 40);
     }
 
@@ -447,6 +466,9 @@ public class PhoneScreen extends Screen {
             case "store" -> store();
             case "settings" -> settings();
             case "telus", "bell", "rogers" -> carrier();
+            case "chess", "checkers", "connect4", "tictactoe" -> boardApp();
+            case "messages" -> messages();
+            case "map" -> mapApp();
             case "game" -> game.render(g, font, 6, 40);
         }
         g.pose().popPose();
@@ -732,13 +754,15 @@ public class PhoneScreen extends Screen {
 
     private void store() {
         title("App Store");
-        for (int i = 0; i < APPS.length; i++) {
-            String[] entry = APPS[i];
+        if (APPS.length > 5) button(92, 19, 34, 13, "More", GREY, () -> index = 1 - index);
+        for (int i = 0; i < Math.min(5, APPS.length - index * 5); i++) {
+            String[] entry = APPS[index * 5 + i];
             boolean has = state.getString("apps").contains(entry[0]);
             int y = 40 + i * 34;
             round(4, y, W - 8, 30, 9, card());
             icon(entry[0], 9, y + 4, 22);
-            text(entry[1], 37, y + 12);
+            text(entry[1], 37, has ? y + 5 : y + 12);
+            if (has) button(37, y + 16, 44, 11, "Uninstall", RED, () -> send("uninstall", tag("app", entry[0])));
             button(92, y + 8, 32, 14, has ? "OPEN" : "GET", has ? GREY : BLUE, () -> {
                 if (has) launch(entry[0], 20, y + 15);
                 else send("install", tag("app", entry[0]));
@@ -930,6 +954,286 @@ public class PhoneScreen extends Screen {
         send("viewSnap", tag("image", id));
     }
 
+    // ---------------------------------------------------------------- board games
+
+    private void boardApp() {
+        if (page.equals("play")) { offline(); return; }
+        if (page.equals("match")) { match(); return; }
+        String name = app.equals("connect4") ? "Connect 4" : app.substring(0, 1).toUpperCase() + app.substring(1);
+        if (page.equals("levels")) {
+            back(() -> subPage(""));
+            text("Difficulty", 42, 19);
+            for (int i = 0; i < 5; i++) {
+                int n = i;
+                button(16, 44 + i * 28, 100, 22, LEVELS[i], i < 2 ? GREEN : i == 2 ? BLUE : RED, () -> {
+                    subPage("play");
+                    level = n;
+                    board = new Board(app);
+                    selected = -1;
+                    thinking = null;
+                });
+            }
+        } else if (page.equals("online")) {
+            back(() -> subPage(""));
+            text("Online", 42, 19);
+            int y = 36;
+            ListTag matches = list("matches");
+            for (int i = 0; i < matches.size() && y < 150; i++) {
+                CompoundTag m = matches.getCompound(i);
+                if (!m.getString("game").equals(app)) continue;
+                boolean invited = !m.getBoolean("accepted") && m.getInt("side") == 1;
+                String status = invited ? "Accept" : m.getBoolean("accepted") ? "Play" : "Waiting";
+                row(y, font.plainSubstrByWidth(m.getString("name"), 70), status, () -> {
+                    if (invited) send("accept", tag("match", m.getString("match")));
+                    subPage("match");
+                    matchId = m.getString("match");
+                    selected = -1;
+                });
+                y += 21;
+            }
+            text("Invite a player", 8, y + 3, GREY, 0.7f);
+            y += 14;
+            ListTag online = list("online");
+            for (int i = 0; i < online.size() && y < 236; i++, y += 21) {
+                CompoundTag c = online.getCompound(i);
+                row(y, font.plainSubstrByWidth(c.getString("name"), 70), "Invite", () -> {
+                    CompoundTag t = friendTag(c.getUUID("id"));
+                    t.putString("game", app);
+                    send("invite", t);
+                });
+            }
+        } else {
+            title(name);
+            icon(app, W / 2 - 28, 50, 56);
+            button(16, 132, 100, 26, "Play Online", BLUE, () -> subPage("online"));
+            button(16, 166, 100, 26, "Play Offline", GREEN, () -> subPage("levels"));
+        }
+    }
+
+    private void offline() {
+        back(() -> subPage("levels"));
+        text(LEVELS[level], 50, 19);
+        int winner = board.winner();
+        if (winner < 0 && board.turn == 1) {
+            if (thinking == null) {
+                Board copy = board.copy();
+                int l = level;
+                thinking = CompletableFuture.supplyAsync(() -> copy.think(l));
+                thinkAt = now();
+            } else if (thinking.isDone() && now() - thinkAt > 400) {
+                board.apply(thinking.join());
+                thinking = null;
+            }
+        }
+        boardView(board, 0, winner < 0 && board.turn == 0, m -> board.apply(m));
+        String status = winner == 0 ? "You win!" : winner == 1 ? "Computer wins" : winner == 2 ? "Draw"
+                : board.turn == 0 ? "Your turn" : "Thinking...";
+        center(status, W / 2f, 188, ink(), 1f);
+        button(36, 210, 60, 18, "New Game", BLUE, () -> {
+            board = new Board(app);
+            thinking = null;
+            selected = -1;
+        });
+    }
+
+    private void match() {
+        back(() -> subPage("online"));
+        CompoundTag m = null;
+        for (int i = 0; i < list("matches").size(); i++)
+            if (list("matches").getCompound(i).getString("match").equals(matchId)) m = list("matches").getCompound(i);
+        if (m == null) {
+            text("Game ended", 40, 60);
+            return;
+        }
+        Board b = Board.load(app, m.getString("board"));
+        int side = m.getInt("side"), winner = b.winner();
+        text(m.getString("name"), 50, 19);
+        boolean mine = m.getBoolean("accepted") && winner < 0 && b.turn == side;
+        boardView(b, side, mine, move -> {
+            CompoundTag t = tag("match", matchId);
+            t.putInt("move", move);
+            send("move", t);
+        });
+        String status = !m.getBoolean("accepted") ? "Waiting..." : winner == 2 ? "Draw"
+                : winner >= 0 ? (winner == side ? "You win!" : "You lose") : mine ? "Your turn" : "Their turn";
+        center(status, W / 2f, 188, ink(), 1f);
+        button(36, 210, 60, 18, "Leave", RED, () -> {
+            send("resign", tag("match", matchId));
+            subPage("online");
+        });
+    }
+
+    private void boardView(Board b, int side, boolean canMove, IntConsumer play) {
+        boolean flip = side == 1 && (b.game.equals("chess") || b.game.equals("checkers"));
+        int size = 128 / b.w, ox = 2, oy = 40;
+        List<Integer> moves = canMove ? b.moves() : List.of();
+        for (int i = 0; i < b.c.length; i++) {
+            int sq = i, v = flip ? b.c.length - 1 - i : i;
+            int x = ox + v % b.w * size, y = oy + v / b.w * size;
+            boolean checkered = b.w == 8;
+            g.fill(x, y, x + size, y + size, b.game.equals("connect4") ? 0xFF1458C8
+                    : checkered ? ((i / 8 + i % 8) % 2 == 0 ? 0xFFEEEED2 : 0xFF769656) : 0xFF8E8E93);
+            if (!checkered && b.game.equals("tictactoe")) g.fill(x + 1, y + 1, x + size - 1, y + size - 1, card());
+            if (i == selected) g.fill(x, y, x + size, y + size, 0x90FFD60A);
+            char p = b.c[i];
+            int colour = Board.side(p) == 0 ? 0xFFFFFFFF : 0xFF111111;
+            if (b.game.equals("connect4"))
+                round(x + 2, y + 2, size - 4, size - 4, size, p == '.' ? 0xFF0B2A5E : Board.side(p) == 0 ? RED : 0xFFFFD60A);
+            else if (p != '.' && b.game.equals("tictactoe"))
+                center(p == 'X' ? "X" : "O", x + size / 2f, y + size / 2f - 10, p == 'X' ? BLUE : RED, 3f);
+            else if (p != '.' && b.game.equals("checkers")) {
+                round(x + 2, y + 2, size - 4, size - 4, size, Board.side(p) == 0 ? RED : 0xFF111111);
+                if (Character.toUpperCase(p) == 'K') center("\u2605", x + size / 2f, y + 4, 0xFFFFD60A, 1f);
+            } else if (p != '.') {
+                String glyph = "\u265A\u265B\u265C\u265D\u265E\u265F".substring("kqrbnp".indexOf(Character.toLowerCase(p))).substring(0, 1);
+                center(glyph, x + size / 2f + 0.5f, y + 3.5f, 0xFF777777, 1.4f);
+                center(glyph, x + size / 2f, y + 3, colour, 1.4f);
+            }
+            boolean target = false;
+            for (int m : moves) if (selected >= 0 && m / 100 == selected && m % 100 == sq) target = true;
+            if (target) round(x + size / 2 - 3, y + size / 2 - 3, 6, 6, 3, 0xA0222222);
+            hit(x, y, size, size, () -> {
+                if (!canMove) return;
+                for (int m : moves) {
+                    boolean placing = b.game.equals("tictactoe") || b.game.equals("connect4");
+                    boolean match = b.game.equals("connect4") ? m % 100 % 7 == sq % 7
+                            : placing ? m % 100 == sq : m / 100 == selected && m % 100 == sq;
+                    if (match) { selected = -1; play.accept(m); return; }
+                }
+                selected = Board.side(b.c[sq]) == side ? sq : -1;
+            });
+        }
+    }
+
+    // ---------------------------------------------------------------- Messages
+
+    void showChat(String id) {
+        app = "messages";
+        subPage("");
+        msgChat = id;
+        draft = "";
+    }
+
+    private void messages() {
+        CompoundTag chat = null;
+        ListTag chats = list("chats");
+        for (int i = 0; i < chats.size(); i++)
+            if (chats.getCompound(i).getString("id").equals(msgChat)) chat = chats.getCompound(i);
+        if (chat != null) { conversation(chat); return; }
+        if (page.equals("new")) {
+            back(() -> { subPage(""); group.clear(); });
+            text("New Message", 42, 19);
+            ListTag people = list("people");
+            int y = 36;
+            for (int i = 0; i < people.size(); i++) {
+                CompoundTag c = people.getCompound(i);
+                if (c.getString("number").isEmpty() || y > 204) continue;
+                UUID id = c.getUUID("id");
+                row(y, font.plainSubstrByWidth(c.getString("name"), 90), group.contains(id) ? "\u2714" : "",
+                        () -> { if (!group.remove(id)) group.add(id); });
+                y += 21;
+            }
+            if (y == 36) text("Nobody has a number yet", 8, 42);
+            button(26, 228, 80, 18, group.size() > 1 ? "Start Group" : "Start Chat", group.isEmpty() ? GREY : BLUE, () -> {
+                CompoundTag members = new CompoundTag();
+                for (UUID id : group) members.putBoolean(id.toString(), true);
+                CompoundTag t = new CompoundTag();
+                t.put("members", members);
+                send("newChat", t);
+                group.clear();
+            });
+            return;
+        }
+        title("Messages");
+        button(104, 19, 22, 14, "+", BLUE, () -> subPage("new"));
+        for (int i = chats.size() - 1, y = 38; i >= 0 && y < 230; i--, y += 28) {
+            CompoundTag c = chats.getCompound(i);
+            ListTag msgs = c.getList("msgs", Tag.TAG_COMPOUND);
+            round(4, y, W - 8, 26, 7, card());
+            round(8, y + 5, 16, 16, 8, GREY);
+            center(c.getString("title").isEmpty() ? "?" : c.getString("title").substring(0, 1), 16, y + 9, 0xFFFFFFFF, 1f);
+            text(font.plainSubstrByWidth(c.getString("title"), 115), 28, y + 4);
+            if (!msgs.isEmpty()) text(font.plainSubstrByWidth(msgs.getCompound(msgs.size() - 1).getString("text"), 140), 28, y + 15, GREY, 0.65f);
+            String id = c.getString("id");
+            hit(4, y, W - 8, 26, () -> { msgChat = id; draft = ""; pageAt = now(); });
+        }
+        if (chats.isEmpty()) text("No messages yet", 8, 42);
+    }
+
+    private void conversation(CompoundTag chat) {
+        back(() -> { msgChat = ""; draft = ""; subPage(""); });
+        String number = chat.getString("number");
+        if (number.isEmpty()) text(chat.getString("title"), 42, 19);
+        else {
+            text(font.plainSubstrByWidth(chat.getString("title"), 40), 40, 19);
+            button(74, 16, 24, 13, "Call", GREEN, () -> callFromChat(number, false));
+            button(101, 16, 27, 13, "Video", BLUE, () -> callFromChat(number, true));
+        }
+        ListTag msgs = chat.getList("msgs", Tag.TAG_COMPOUND);
+        int bottom = 232;
+        for (int i = msgs.size() - 1; i >= 0; i--) {
+            CompoundTag m = msgs.getCompound(i);
+            boolean mine = m.getBoolean("mine"), named = !mine && chat.getBoolean("group");
+            var lines = font.getSplitter().splitLines(m.getString("text"), 120, Style.EMPTY);
+            int height = lines.size() * 8 + 6, top = bottom - height;
+            if (top - (named ? 8 : 0) < 32) break;
+            int wide = 0;
+            for (var line : lines) wide = Math.max(wide, (int) (font.width(line.getString()) * 0.75f));
+            int x = mine ? W - 16 - wide : 4;
+            round(x, top, wide + 12, height, 7, mine ? BLUE : dark() ? 0xFF2C2C2E : 0xFFE5E5EA);
+            for (int k = 0; k < lines.size(); k++)
+                text(lines.get(k).getString(), x + 6, top + 4 + k * 8, mine ? 0xFFFFFFFF : ink(), 0.75f);
+            if (named) text(m.getString("from"), 8, top - 7, GREY, 0.6f);
+            bottom = top - (named ? 11 : 3);
+        }
+        round(5, 236, W - 10, 16, 8, card());
+        String shown = draft;
+        while (font.width(shown) * 0.75f > 108) shown = shown.substring(1);
+        text(draft.isEmpty() ? "Message" : shown + "_", 11, 241, draft.isEmpty() ? GREY : ink(), 0.75f);
+    }
+
+    private void callFromChat(String number, boolean withVideo) {
+        launch("phone", W / 2f, H / 2f);
+        dial = number;
+        call(withVideo);
+    }
+
+    // ---------------------------------------------------------------- map
+
+    private void mapApp() {
+        var level = minecraft.level;
+        var me = minecraft.player.blockPosition();
+        if (now() - mapAt > 500) {
+            mapAt = now();
+            var pos = new BlockPos.MutableBlockPos();
+            for (int i = 0; i < map.length; i++) {
+                int x = me.getX() + (i % 60 - 30) * zoom, z = me.getZ() + (i / 60 - 45) * zoom;
+                map[i] = 0xFF2C2C2E;
+                if (!level.getChunkSource().hasChunk(x >> 4, z >> 4)) continue;
+                int y = level.getHeight(Heightmap.Types.WORLD_SURFACE, x, z) - 1;
+                if (level.dimensionType().hasCeiling()) {
+                    y = me.getY() + 1;
+                    while (y > me.getY() - 24 && level.getBlockState(pos.set(x, y, z)).isAir()) y--;
+                }
+                pos.set(x, y, z);
+                map[i] = 0xFF000000 | level.getBlockState(pos).getMapColor(level, pos).col;
+            }
+        }
+        for (int i = 0; i < map.length; i++) {
+            int x = 6 + i % 60 * 2, y = 34 + i / 60 * 2;
+            g.fill(x, y, x + 2, y + 2, map[i]);
+        }
+        title("Map");
+        // red dot is you, the white dot shows which way you face
+        double yaw = Math.toRadians(minecraft.player.getYRot());
+        round(63 - (int) Math.round(Math.sin(yaw) * 6), 121 + (int) Math.round(Math.cos(yaw) * 6), 3, 3, 1, 0xFFFFFFFF);
+        round(61, 119, 7, 7, 3, RED);
+        text("N", 63, 37, 0xFFFFFFFF, 0.8f);
+        center("X " + me.getX() + "  Y " + me.getY() + "  Z " + me.getZ(), W / 2f, 218, ink(), 0.75f);
+        button(30, 232, 32, 16, "+", BLUE, () -> { zoom = Math.max(1, zoom / 2); mapAt = 0; });
+        button(70, 232, 32, 16, "-", BLUE, () -> { zoom = Math.min(8, zoom * 2); mapAt = 0; });
+    }
+
     // ---------------------------------------------------------------- Blockgram
 
     private void gram() {
@@ -1035,7 +1339,7 @@ public class PhoneScreen extends Screen {
         if (naming && key == GLFW.GLFW_KEY_ENTER) saveName();
         if (key == GLFW.GLFW_KEY_BACKSPACE) {
             if (naming && !newName.isEmpty()) newName = newName.substring(0, newName.length() - 1);
-            else if (chatWith != null && !draft.isEmpty()) draft = draft.substring(0, draft.length() - 1);
+            else if ((chatWith != null || !msgChat.isEmpty()) && !draft.isEmpty()) draft = draft.substring(0, draft.length() - 1);
             else if (!picked.isEmpty() && !caption.isEmpty()) caption = caption.substring(0, caption.length() - 1);
             else if ((app.equals("phone") || app.equals("telus") || app.equals("bell") || app.equals("rogers"))
                     && !dial.isEmpty()) dial = dial.substring(0, dial.length() - 1);
@@ -1048,6 +1352,13 @@ public class PhoneScreen extends Screen {
             send("chat", t);
             draft = "";
         }
+        if (!msgChat.isEmpty() && !draft.isBlank()
+                && (key == GLFW.GLFW_KEY_ENTER || key == GLFW.GLFW_KEY_KP_ENTER)) {
+            CompoundTag t = tag("chat", msgChat);
+            t.putString("text", draft);
+            send("message", t);
+            draft = "";
+        }
         if (game != null) game.key(key);
         return true;
     }
@@ -1058,6 +1369,7 @@ public class PhoneScreen extends Screen {
         if (app.equals("settings") && page.equals("name") && newName.length() < 16) newName += c;
         if (!picked.isEmpty() && caption.length() < 40) caption += c;
         if (chatWith != null && draft.length() < 40) draft += c;
+        if (!msgChat.isEmpty() && draft.length() < 80) draft += c;
         if ((app.equals("phone") || app.equals("telus") || app.equals("bell") || app.equals("rogers"))
                 && c >= '0' && c <= '9' && dial.length() < 10) dial += c;
         return true;
