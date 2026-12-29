@@ -13,7 +13,7 @@ public class PhoneItem extends Item {
 
     @Override
     public InteractionResultHolder<ItemStack> use(Level level, Player player, InteractionHand hand) {
-        if (player instanceof ServerPlayer sp) PhoneServer.open(sp);
+        if (player instanceof ServerPlayer sp) PhoneServer.open(sp, player.getItemInHand(hand));
         return InteractionResultHolder.sidedSuccess(player.getItemInHand(hand), level.isClientSide);
     }
 }

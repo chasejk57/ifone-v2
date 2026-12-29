@@ -3,8 +3,12 @@ package com.blockphone;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.ListTag;
 import net.minecraft.nbt.Tag;
+import net.minecraft.core.component.DataComponents;
+import net.minecraft.network.chat.Component;
+import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.item.ItemStack;
 import net.neoforged.fml.ModList;
 
 import java.nio.ByteBuffer;
@@ -14,45 +18,114 @@ import java.util.*;
 
 public final class PhoneServer {
     private static final class Call {
-        UUID caller, callee;
+        UUID caller, callee;           // players
+        UUID callerPhone, calleePhone; // the phones they are using
         boolean video, active;
         UUID other(UUID me) { return me.equals(caller) ? callee : caller; }
     }
 
     private static final Map<UUID, Call> CALLS = new HashMap<>();
     private static final Set<UUID> UNLOCKED = new HashSet<>();
+    /** player -> the phone they have open */
+    private static final Map<UUID, UUID> ACTIVE = new HashMap<>();
+    private static int ticks;
     private static final Map<UUID, Integer> FAILS = new HashMap<>();
     private static final Map<UUID, Long> WAIT = new HashMap<>();
 
-    static void reset() { CALLS.clear(); UNLOCKED.clear(); FAILS.clear(); WAIT.clear(); }
+    static void reset() { CALLS.clear(); UNLOCKED.clear(); ACTIVE.clear(); FAILS.clear(); WAIT.clear(); }
 
     static void logout(Player p) {
         if (p instanceof ServerPlayer sp) hangUp(sp);
         UNLOCKED.remove(p.getUUID());
+        ACTIVE.remove(p.getUUID());
     }
 
-    static boolean hasPhone(ServerPlayer p) {
-        return p.getInventory().contains(s -> s.is(BlockPhone.PHONE.get()));
+    // ---- which phone is which
+
+    /** Phones the player is carrying, hands first. */
+    private static List<ItemStack> phones(ServerPlayer p) {
+        List<ItemStack> found = new ArrayList<>();
+        List<ItemStack> all = new ArrayList<>(List.of(p.getMainHandItem(), p.getOffhandItem()));
+        for (int i = 0; i < p.getInventory().getContainerSize(); i++) all.add(p.getInventory().getItem(i));
+        all.add(p.containerMenu.getCarried());
+        for (ItemStack s : all)
+            if (s.is(BlockPhone.PHONE.get()) && found.stream().noneMatch(o -> o == s)) found.add(s);
+        return found;
     }
 
-    static void open(ServerPlayer p) {
+    private static boolean carries(ServerPlayer p, UUID phone) {
+        return phone != null && phones(p).stream().anyMatch(s -> phone.equals(s.get(BlockPhone.PHONE_ID.get())));
+    }
+
+    /** Whoever is carrying this phone right now, or null. */
+    private static ServerPlayer holder(MinecraftServer server, UUID phone) {
+        for (ServerPlayer p : server.getPlayerList().getPlayers()) if (carries(p, phone)) return p;
+        return null;
+    }
+
+    private static String phoneName(PhoneData d, UUID phone) {
+        return d.user(phone).getString("name");
+    }
+
+    /** Gives a brand new phone its id and name. */
+    private static UUID setUp(ServerPlayer p, ItemStack stack) {
+        UUID id = stack.get(BlockPhone.PHONE_ID.get());
+        if (id != null) return id;
+        PhoneData d = PhoneData.get(p.server);
+        String owner = p.getUUID().toString();
+        // the first phone a player sets up takes over data saved before phones were separate
+        boolean inherit = d.users.contains(owner) && !d.users.getCompound(owner).getBoolean("claimed");
+        id = inherit ? p.getUUID() : UUID.randomUUID();
+        Set<String> names = new HashSet<>();
+        for (String key : d.users.getAllKeys())
+            if (!key.equals(id.toString())) names.add(d.users.getCompound(key).getString("name"));
+        String base = p.getGameProfile().getName(), name = base;
+        for (int n = 2; names.contains(name); n++) name = base + " " + n;
+        CompoundTag u = d.user(id);
+        u.putString("name", name);
+        u.putBoolean("claimed", true);
+        d.setDirty();
+        stack.set(BlockPhone.PHONE_ID.get(), id);
+        stack.set(DataComponents.CUSTOM_NAME, Component.literal(name + "'s Phone"));
+        return id;
+    }
+
+    static void open(ServerPlayer p, ItemStack stack) {
+        ACTIVE.put(p.getUUID(), setUp(p, stack));
         UNLOCKED.remove(p.getUUID());
         sendState(p, true);
     }
 
+    /** Hang up or close the screen when a phone leaves someone's pockets. */
+    static void tick(MinecraftServer server) {
+        if (++ticks % 10 != 0) return;
+        for (ServerPlayer p : server.getPlayerList().getPlayers()) {
+            Call c = CALLS.get(p.getUUID());
+            if (c != null) {
+                UUID mine = p.getUUID().equals(c.caller) ? c.callerPhone : c.calleePhone;
+                if (!carries(p, mine)) hangUp(p);
+            }
+            UUID open = ACTIVE.get(p.getUUID());
+            if (open != null && !carries(p, open)) {
+                ACTIVE.remove(p.getUUID());
+                UNLOCKED.remove(p.getUUID());
+                Net.send(p, "close", new CompoundTag());
+            }
+        }
+    }
+
     private static boolean locked(ServerPlayer p, PhoneData d) {
-        return d.user(p.getUUID()).contains("pass") && !UNLOCKED.contains(p.getUUID());
+        return d.user(ACTIVE.get(p.getUUID())).contains("pass") && !UNLOCKED.contains(p.getUUID());
     }
 
     private static void sendState(ServerPlayer p, boolean open) {
+        UUID me = ACTIVE.get(p.getUUID());
+        if (me == null) return;
         PhoneData d = PhoneData.get(p.server);
-        CompoundTag u = d.user(p.getUUID());
+        CompoundTag u = d.user(me);
         CompoundTag s = new CompoundTag();
         boolean locked = locked(p, d);
-        if (!u.getString("name").equals(p.getGameProfile().getName())) {
-            u.putString("name", p.getGameProfile().getName());
-            d.setDirty();
-        }
+        s.putString("name", phoneName(d, me));
         s.putBoolean("open", open);
         s.putBoolean("locked", locked);
         s.putBoolean("hasPass", u.contains("pass"));
@@ -68,7 +141,7 @@ public final class PhoneServer {
             ListTag feed = d.posts.copy();
             for (int i = 0; i < feed.size(); i++) {
                 CompoundTag post = feed.getCompound(i);
-                post.putBoolean("liked", post.getCompound("likes").contains(p.getUUID().toString()));
+                post.putBoolean("liked", post.getCompound("likes").contains(me.toString()));
                 post.putInt("likeCount", post.getCompound("likes").size());
                 post.remove("likes");
             }
@@ -76,20 +149,24 @@ public final class PhoneServer {
             ListTag online = new ListTag();
             for (ServerPlayer o : p.server.getPlayerList().getPlayers()) {
                 if (o == p) continue;
-                CompoundTag c = new CompoundTag();
-                c.putUUID("id", o.getUUID());
-                c.putString("name", o.getGameProfile().getName());
-                online.add(c);
+                for (ItemStack stack : phones(o)) {
+                    UUID other = stack.get(BlockPhone.PHONE_ID.get());
+                    if (other == null) continue;
+                    CompoundTag c = new CompoundTag();
+                    c.putUUID("id", other);
+                    c.putString("name", phoneName(d, other));
+                    online.add(c);
+                }
             }
             s.put("online", online);
-            s.put("friends", friends(p, d));
+            s.put("friends", friends(p.server, d, me));
             d.expireStories();
             ListTag stories = d.stories.copy();
             for (int i = 0; i < stories.size(); i++) {
                 CompoundTag story = stories.getCompound(i);
-                story.putBoolean("mine", story.getUUID("author").equals(p.getUUID()));
+                story.putBoolean("mine", story.getUUID("author").equals(me));
                 story.putInt("views", story.getCompound("viewers").size());
-                story.putBoolean("seen", story.getCompound("viewers").contains(p.getUUID().toString()));
+                story.putBoolean("seen", story.getCompound("viewers").contains(me.toString()));
                 story.remove("viewers");
             }
             s.put("stories", stories);
@@ -97,33 +174,60 @@ public final class PhoneServer {
         Net.send(p, "state", s);
     }
 
-    private static void notify(ServerPlayer p, String title, String body) {
-        PhoneData d = PhoneData.get(p.server);
+    /** Saved on the phone, and shown to whoever is carrying it. */
+    private static void notify(MinecraftServer server, UUID phone, String title, String body) {
+        PhoneData d = PhoneData.get(server);
+        CompoundTag u = d.user(phone);
         CompoundTag n = new CompoundTag();
         n.putString("title", title);
         n.putString("body", body);
-        ListTag notes = PhoneData.list(d.user(p.getUUID()), "notes");
+        ListTag notes = PhoneData.list(u, "notes");
         notes.add(0, n.copy());
         while (notes.size() > 12) notes.remove(notes.size() - 1);
         d.setDirty();
-        // no preview on a locked phone
-        if (d.user(p.getUUID()).contains("pass")) n.putString("body", "Unlock to view");
-        if (hasPhone(p)) Net.send(p, "notify", n);
+        ServerPlayer p = holder(server, phone);
+        if (p == null) return;
+        boolean unlocked = phone.equals(ACTIVE.get(p.getUUID())) && UNLOCKED.contains(p.getUUID());
+        if (u.contains("pass") && !unlocked) n.putString("body", "Unlock to view");
+        if (phones(p).size() > 1) n.putString("title", title + " - " + u.getString("name"));
+        Net.send(p, "notify", n);
+    }
+
+    /** A message for the player that is not saved on any phone. */
+    private static void alert(ServerPlayer p, String title, String body) {
+        CompoundTag n = new CompoundTag();
+        n.putString("title", title);
+        n.putString("body", body);
+        Net.send(p, "notify", n);
     }
 
     static void handle(ServerPlayer p, String kind, CompoundTag in) {
         if (kind.equals("hangup")) { hangUp(p); return; }
-        if (!hasPhone(p)) return;
-        PhoneData d = PhoneData.get(p.server);
-        CompoundTag u = d.user(p.getUUID());
-        String name = p.getGameProfile().getName();
-
         switch (kind) {
-            case "open" -> { open(p); return; }
-            case "unlock" -> { unlock(p, u, in.getString("code")); return; }
+            case "open" -> {
+                List<ItemStack> carried = phones(p);
+                if (carried.isEmpty()) return;
+                // if one of the phones is ringing, open that one
+                Call c = CALLS.get(p.getUUID());
+                ItemStack pick = carried.get(0);
+                if (c != null) {
+                    UUID inCall = p.getUUID().equals(c.caller) ? c.callerPhone : c.calleePhone;
+                    for (ItemStack stack : carried)
+                        if (inCall.equals(stack.get(BlockPhone.PHONE_ID.get()))) pick = stack;
+                }
+                open(p, pick);
+                return;
+            }
             case "answer" -> { answer(p); return; }
             case "frame" -> { frame(p, in.getByteArray("png")); return; }
         }
+        UUID me = ACTIVE.get(p.getUUID());
+        if (!carries(p, me)) return;
+        MinecraftServer server = p.server;
+        PhoneData d = PhoneData.get(server);
+        CompoundTag u = d.user(me);
+        String name = phoneName(d, me);
+        if (kind.equals("unlock")) { unlock(p, me, u, in.getString("code")); return; }
         if (locked(p, d)) {
             // the lock screen still shows the wallpaper
             if (kind.equals("getImage") && in.getString("image").equals(u.getString("wallpaperImage")))
@@ -137,7 +241,7 @@ public final class PhoneServer {
                 String code = in.getString("code");
                 if (code.isEmpty()) { u.remove("pass"); u.remove("passLen"); }
                 else if (code.matches("\\d{4}|\\d{6}")) {
-                    u.putString("pass", hash(p, code));
+                    u.putString("pass", hash(me, code));
                     u.putInt("passLen", code.length());
                     UNLOCKED.add(p.getUUID());
                 }
@@ -151,6 +255,19 @@ public final class PhoneServer {
                     u.putString("apps", u.getString("apps") + app + ",");
             }
             case "clearNotes" -> u.remove("notes");
+            case "rename" -> {
+                String wanted = in.getString("name").strip();
+                if (wanted.isEmpty() || wanted.length() > 16) return;
+                for (String key : d.users.getAllKeys())
+                    if (!key.equals(me.toString()) && d.users.getCompound(key).getString("name").equalsIgnoreCase(wanted)) {
+                        alert(p, "Settings", "Name already taken");
+                        return;
+                    }
+                u.putString("name", wanted);
+                for (ItemStack stack : phones(p))
+                    if (me.equals(stack.get(BlockPhone.PHONE_ID.get())))
+                        stack.set(DataComponents.CUSTOM_NAME, Component.literal(wanted + "'s Phone"));
+            }
             case "photo" -> {
                 byte[] png = in.getByteArray("png");
                 if (!validPng(png)) return;
@@ -169,48 +286,52 @@ public final class PhoneServer {
                 if (!owns(u, "photos", in.getString("image"))) return;
                 CompoundTag post = new CompoundTag();
                 post.putString("id", UUID.randomUUID().toString());
-                post.putUUID("author", p.getUUID());
+                post.putUUID("author", me);
                 post.putString("name", name);
                 post.putString("image", in.getString("image"));
                 post.putString("caption", cut(in.getString("caption")));
                 post.put("likes", new CompoundTag());
                 d.posts.add(0, post);
                 while (d.posts.size() > 25) d.posts.remove(d.posts.size() - 1);
-                for (ServerPlayer o : p.server.getPlayerList().getPlayers())
-                    if (o != p) notify(o, "Blockgram", name + " posted a photo");
+                for (ServerPlayer o : server.getPlayerList().getPlayers()) {
+                    if (o == p) continue;
+                    for (ItemStack stack : phones(o)) {
+                        UUID other = stack.get(BlockPhone.PHONE_ID.get());
+                        if (other != null) notify(server, other, "Blockgram", name + " posted a photo");
+                    }
+                }
             }
             case "like" -> {
                 for (int i = 0; i < d.posts.size(); i++) {
                     CompoundTag post = d.posts.getCompound(i);
                     if (!post.getString("id").equals(in.getString("id"))) continue;
                     CompoundTag likes = post.getCompound("likes");
-                    String me = p.getUUID().toString();
-                    if (likes.contains(me)) likes.remove(me);
+                    String key = me.toString();
+                    if (likes.contains(key)) likes.remove(key);
                     else {
-                        likes.putBoolean(me, true);
-                        ServerPlayer author = p.server.getPlayerList().getPlayer(post.getUUID("author"));
-                        if (author != null && author != p) notify(author, "Blockgram", name + " liked your photo");
+                        likes.putBoolean(key, true);
+                        UUID author = post.getUUID("author");
+                        if (!author.equals(me)) notify(server, author, "Blockgram", name + " liked your photo");
                     }
                 }
             }
             case "snap" -> {
                 if (!owns(u, "photos", in.getString("image"))) return;
                 UUID to = in.getUUID("to");
-                if (to.equals(p.getUUID()) || !d.users.contains(to.toString())) return;
+                if (to.equals(me) || !d.users.contains(to.toString())) return;
                 CompoundTag snap = new CompoundTag();
                 snap.putString("image", in.getString("image"));
                 snap.putString("from", name);
-                snap.putUUID("fromId", p.getUUID());
+                snap.putUUID("fromId", me);
                 snap.putString("caption", cut(in.getString("caption")));
                 snap.putInt("filter", in.getInt("filter"));
                 snap.putInt("seconds", Math.max(3, Math.min(10, in.getInt("seconds"))));
                 ListTag inbox = PhoneData.list(d.user(to), "snaps");
                 inbox.add(snap);
                 while (inbox.size() > 10) inbox.remove(0);
-                streak(d.pair(p.getUUID(), to), p.getUUID());
-                ServerPlayer target = p.server.getPlayerList().getPlayer(to);
-                if (target != null) notify(target, "Blink", name + " sent you a snap");
-                notify(p, "Blink", "Snap sent");
+                streak(d.pair(me, to), me);
+                notify(server, to, "Blink", name + " sent you a snap");
+                notify(server, me, "Blink", "Snap sent");
             }
             // Sends the picture one last time, then removes it: snaps can be viewed once.
             case "viewSnap" -> {
@@ -219,9 +340,9 @@ public final class PhoneServer {
                     CompoundTag snap = inbox.getCompound(i);
                     if (!snap.getString("image").equals(in.getString("image"))) continue;
                     sendImage(p, d, u, in.getString("image"));
-                    ServerPlayer from = p.server.getPlayerList().getPlayer(snap.getUUID("fromId"));
+                    UUID from = snap.getUUID("fromId");
                     inbox.remove(i);
-                    if (from != null) notify(from, "Blink", name + " opened your snap");
+                    notify(server, from, "Blink", name + " opened your snap");
                     break;
                 }
             }
@@ -229,7 +350,7 @@ public final class PhoneServer {
                 if (!owns(u, "photos", in.getString("image"))) return;
                 CompoundTag story = new CompoundTag();
                 story.putString("id", UUID.randomUUID().toString());
-                story.putUUID("author", p.getUUID());
+                story.putUUID("author", me);
                 story.putString("name", name);
                 story.putString("image", in.getString("image"));
                 story.putString("caption", cut(in.getString("caption")));
@@ -239,54 +360,59 @@ public final class PhoneServer {
                 story.put("viewers", new CompoundTag());
                 d.stories.add(0, story);
                 while (d.stories.size() > 20) d.stories.remove(d.stories.size() - 1);
-                notify(p, "Blink", "Added to your story");
+                notify(server, me, "Blink", "Added to your story");
             }
             case "viewStory" -> {
                 for (int i = 0; i < d.stories.size(); i++) {
                     CompoundTag story = d.stories.getCompound(i);
-                    if (!story.getString("id").equals(in.getString("id")) || story.getUUID("author").equals(p.getUUID())) continue;
-                    story.getCompound("viewers").putBoolean(p.getUUID().toString(), true);
+                    if (!story.getString("id").equals(in.getString("id")) || story.getUUID("author").equals(me)) continue;
+                    story.getCompound("viewers").putBoolean(me.toString(), true);
                 }
             }
             case "chat" -> {
                 UUID to = in.getUUID("to");
                 String text = cut(in.getString("text")).strip();
-                if (text.isEmpty() || to.equals(p.getUUID()) || !d.users.contains(to.toString())) return;
+                if (text.isEmpty() || to.equals(me) || !d.users.contains(to.toString())) return;
                 CompoundTag msg = new CompoundTag();
                 msg.putString("from", name);
+                msg.putUUID("fromId", me);
                 msg.putString("text", text);
-                ListTag msgs = PhoneData.list(d.pair(p.getUUID(), to), "msgs");
+                ListTag msgs = PhoneData.list(d.pair(me, to), "msgs");
                 msgs.add(msg);
                 while (msgs.size() > 12) msgs.remove(0);
                 CompoundTag unread = d.user(to).getCompound("unread");
-                unread.putInt(p.getUUID().toString(), unread.getInt(p.getUUID().toString()) + 1);
+                unread.putInt(me.toString(), unread.getInt(me.toString()) + 1);
                 d.user(to).put("unread", unread);
-                ServerPlayer target = p.server.getPlayerList().getPlayer(to);
-                if (target != null) notify(target, "Blink", name + ": " + text);
+                notify(server, to, "Blink", name + ": " + text);
             }
             case "openChat" -> u.getCompound("unread").remove(in.getUUID("to").toString());
-            case "call" -> call(p, in.getUUID("to"), in.getBoolean("video"));
+            case "call" -> call(p, me, in.getUUID("to"), in.getBoolean("video"));
             default -> { return; }
         }
         d.setDirty();
         sendState(p, false);
     }
 
-    private static ListTag friends(ServerPlayer p, PhoneData d) {
+    private static ListTag friends(MinecraftServer server, PhoneData d, UUID me) {
         ListTag out = new ListTag();
-        CompoundTag unread = d.user(p.getUUID()).getCompound("unread");
+        CompoundTag unread = d.user(me).getCompound("unread");
         for (String key : d.users.getAllKeys()) {
             String name = d.users.getCompound(key).getString("name");
-            if (key.equals(p.getUUID().toString()) || name.isEmpty()) continue;
+            if (key.equals(me.toString()) || name.isEmpty()) continue;
             UUID id = UUID.fromString(key);
-            CompoundTag pair = d.pair(p.getUUID(), id);
+            CompoundTag pair = d.pair(me, id);
             CompoundTag f = new CompoundTag();
             f.putUUID("id", id);
             f.putString("name", name);
-            f.putBoolean("online", p.server.getPlayerList().getPlayer(id) != null);
+            f.putBoolean("online", holder(server, id) != null);
             f.putInt("unread", unread.getInt(key));
             f.putInt("streak", pair.getLong("streakDay") >= today() - 1 ? pair.getInt("streak") : 0);
-            f.put("msgs", PhoneData.list(pair, "msgs").copy());
+            ListTag msgs = PhoneData.list(pair, "msgs").copy();
+            for (int i = 0; i < msgs.size(); i++) {
+                CompoundTag m = msgs.getCompound(i);
+                m.putBoolean("mine", m.hasUUID("fromId") && m.getUUID("fromId").equals(me));
+            }
+            f.put("msgs", msgs);
             out.add(f);
         }
         return out;
@@ -304,47 +430,52 @@ public final class PhoneServer {
         pair.putLong("streakDay", day);
     }
 
-    private static void unlock(ServerPlayer p, CompoundTag u, String code) {
+    private static void unlock(ServerPlayer p, UUID me, CompoundTag u, String code) {
         long now = System.currentTimeMillis();
-        if (now < WAIT.getOrDefault(p.getUUID(), 0L)) { notify(p, "Passcode", "Wait 30 seconds"); return; }
-        if (hash(p, code).equals(u.getString("pass"))) {
+        // wrong tries count against the phone, so passing it around does not reset them
+        if (now < WAIT.getOrDefault(me, 0L)) { alert(p, "Passcode", "Wait 30 seconds"); return; }
+        if (hash(me, code).equals(u.getString("pass"))) {
             UNLOCKED.add(p.getUUID());
-            FAILS.remove(p.getUUID());
-        } else if (FAILS.merge(p.getUUID(), 1, Integer::sum) >= 5) {
-            WAIT.put(p.getUUID(), now + 30_000);
-            FAILS.remove(p.getUUID());
+            FAILS.remove(me);
+        } else if (FAILS.merge(me, 1, Integer::sum) >= 5) {
+            WAIT.put(me, now + 30_000);
+            FAILS.remove(me);
         }
         sendState(p, false);
     }
 
-    private static void call(ServerPlayer p, UUID target, boolean video) {
-        ServerPlayer to = p.server.getPlayerList().getPlayer(target);
-        if (to == null || to == p || !hasPhone(to)) { notify(p, "Phone", "Unavailable"); return; }
-        if (CALLS.containsKey(p.getUUID()) || CALLS.containsKey(target)) { notify(p, "Phone", "Line busy"); return; }
+    private static void call(ServerPlayer p, UUID me, UUID target, boolean video) {
+        ServerPlayer to = holder(p.server, target);
+        if (to == null || to == p) { alert(p, "Phone", "Unavailable"); return; }
+        if (CALLS.containsKey(p.getUUID()) || CALLS.containsKey(to.getUUID())) { alert(p, "Phone", "Line busy"); return; }
+        PhoneData d = PhoneData.get(p.server);
         Call c = new Call();
         c.caller = p.getUUID();
-        c.callee = target;
+        c.callee = to.getUUID();
+        c.callerPhone = me;
+        c.calleePhone = target;
         c.video = video;
         CALLS.put(c.caller, c);
         CALLS.put(c.callee, c);
-        callState(p, "calling", to.getGameProfile().getName(), video);
-        callState(to, "ringing", p.getGameProfile().getName(), video);
-        notify(to, video ? "FaceCall" : "Phone", p.getGameProfile().getName() + " is calling");
+        callState(p, "calling", phoneName(d, target), video);
+        callState(to, "ringing", phoneName(d, me), video);
+        notify(p.server, target, video ? "FaceCall" : "Phone", phoneName(d, me) + " is calling");
     }
 
     private static void answer(ServerPlayer p) {
         Call c = CALLS.get(p.getUUID());
-        if (c == null || c.active || !c.callee.equals(p.getUUID())) return;
+        if (c == null || c.active || !c.callee.equals(p.getUUID()) || !carries(p, c.calleePhone)) return;
         ServerPlayer caller = p.server.getPlayerList().getPlayer(c.caller);
         if (caller == null) { hangUp(p); return; }
         c.active = true;
         boolean audio = ModList.get().isLoaded("voicechat") && Voice.join(caller, p);
         if (!audio) {
-            notify(p, "Phone", "No voice: check Simple Voice Chat");
-            notify(caller, "Phone", "No voice: check Simple Voice Chat");
+            alert(p, "Phone", "No voice: check Simple Voice Chat");
+            alert(caller, "Phone", "No voice: check Simple Voice Chat");
         }
-        callState(p, "active", caller.getGameProfile().getName(), c.video);
-        callState(caller, "active", p.getGameProfile().getName(), c.video);
+        PhoneData d = PhoneData.get(p.server);
+        callState(p, "active", phoneName(d, c.callerPhone), c.video);
+        callState(caller, "active", phoneName(d, c.calleePhone), c.video);
     }
 
     private static void hangUp(ServerPlayer p) {
@@ -411,10 +542,10 @@ public final class PhoneServer {
 
     private static String cut(String s) { return s.length() > 40 ? s.substring(0, 40) : s; }
 
-    private static String hash(ServerPlayer p, String code) {
+    private static String hash(UUID phone, String code) {
         try {
             MessageDigest md = MessageDigest.getInstance("SHA-256");
-            return HexFormat.of().formatHex(md.digest((p.getUUID() + code).getBytes(StandardCharsets.UTF_8)));
+            return HexFormat.of().formatHex(md.digest((phone + code).getBytes(StandardCharsets.UTF_8)));
         } catch (Exception e) {
             throw new IllegalStateException(e);
         }

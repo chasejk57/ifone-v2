@@ -103,6 +103,10 @@ public final class ClientPhone {
                             Component.literal(data.getString("title")), Component.literal(data.getString("body")));
                 }
             }
+            case "close" -> {
+                if (mc.screen instanceof PhoneScreen) mc.setScreen(null);
+                state = new CompoundTag();
+            }
             case "call" -> {
                 callState = data.getString("state");
                 callName = data.getString("name");

@@ -33,7 +33,7 @@ public class PhoneScreen extends Screen {
     private record Hit(int x, int y, int w, int h, Runnable run) { }
 
     private final List<Hit> hits = new ArrayList<>();
-    private String app = "home", page = "", tab = "camera", draft = "";
+    private String app = "home", page = "", tab = "camera", draft = "", newName = "";
     private String code = "", firstCode = "", caption = "", picked = "", viewing = "", openPhoto = "";
     private int index, viewTicks, shownFilter, filter, seconds = 5, newLength;
     private boolean rang, selfie, toStory, dropdown, keypadUp, pendingUnlock, interactive = true;
@@ -348,6 +348,7 @@ public class PhoneScreen extends Screen {
         g.pose().translate(0, offset, 100);
         wallpaper(0, 0, W, H, 18);
         float up = keypadUp ? ease(keypadAt, 300) : 0;
+        if (!keypadUp) center(state.getString("name") + "'s Phone", W / 2f, 86, 0xFFFFFFFF, 0.75f);
         long time = minecraft.level.getDayTime() + 6000;
         center(String.format("%d:%02d", time / 1000 % 24, time % 1000 * 60 / 1000),
                 W / 2f, lerp(48, 24, up), 0xFFFFFFFF, lerp(3.2f, 1.6f, up));
@@ -550,13 +551,29 @@ public class PhoneScreen extends Screen {
             case "wallpaper" -> wallpaperSettings();
             case "passcode" -> passcodeSettings();
             case "display" -> displaySettings();
+            case "name" -> nameSettings();
             default -> {
                 title("Settings");
                 row(42, "Wallpaper", ">", () -> subPage("wallpaper"));
                 row(63, "Passcode", ">", () -> subPage("passcode"));
                 row(84, "Display & Brightness", ">", () -> subPage("display"));
+                row(105, "Phone Name", ">", () -> { subPage("name"); newName = state.getString("name"); });
             }
         }
+    }
+
+    private void nameSettings() {
+        back(() -> subPage(""));
+        text("Phone Name", 42, 19);
+        round(5, 40, W - 10, 18, 6, card());
+        text(newName + "_", 11, 46, ink(), 0.75f);
+        button(36, 66, 60, 17, "Save", BLUE, this::saveName);
+    }
+
+    private void saveName() {
+        if (newName.isBlank()) return;
+        send("rename", tag("name", newName));
+        subPage("");
     }
 
     private void wallpaperSettings() {
@@ -828,7 +845,7 @@ public class PhoneScreen extends Screen {
         ListTag msgs = friend.getList("msgs", Tag.TAG_COMPOUND);
         for (int i = Math.max(0, msgs.size() - 9), line = 0; i < msgs.size(); i++, line++) {
             CompoundTag m = msgs.getCompound(i);
-            boolean mine = m.getString("from").equals(minecraft.player.getGameProfile().getName());
+            boolean mine = m.getBoolean("mine");
             int w = Math.min(120, (int) (font.width(m.getString("text")) * 0.7f) + 10);
             int x = mine ? W - 5 - w : 5, y = 34 + line * 20;
             round(x, y, w, 16, 8, mine ? BLUE : card());
@@ -971,8 +988,11 @@ public class PhoneScreen extends Screen {
     @Override
     public boolean keyPressed(int key, int scan, int mods) {
         if (key == GLFW.GLFW_KEY_ESCAPE) { onClose(); return true; }
+        boolean naming = app.equals("settings") && page.equals("name");
+        if (naming && key == GLFW.GLFW_KEY_ENTER) saveName();
         if (key == GLFW.GLFW_KEY_BACKSPACE) {
-            if (chatWith != null && !draft.isEmpty()) draft = draft.substring(0, draft.length() - 1);
+            if (naming && !newName.isEmpty()) newName = newName.substring(0, newName.length() - 1);
+            else if (chatWith != null && !draft.isEmpty()) draft = draft.substring(0, draft.length() - 1);
             else if (!picked.isEmpty() && !caption.isEmpty()) caption = caption.substring(0, caption.length() - 1);
             else if (!code.isEmpty()) code = code.substring(0, code.length() - 1);
         }
@@ -990,6 +1010,7 @@ public class PhoneScreen extends Screen {
     @Override
     public boolean charTyped(char c, int mods) {
         if (!StringUtil.isAllowedChatCharacter(c)) return true;
+        if (app.equals("settings") && page.equals("name") && newName.length() < 16) newName += c;
         if (!picked.isEmpty() && caption.length() < 40) caption += c;
         if (chatWith != null && draft.length() < 40) draft += c;
         return true;

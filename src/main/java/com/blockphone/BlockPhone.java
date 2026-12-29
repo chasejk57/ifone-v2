@@ -1,6 +1,9 @@
 package com.blockphone;
 
 import com.blockphone.client.ClientPhone;
+import net.minecraft.core.UUIDUtil;
+import net.minecraft.core.component.DataComponentType;
+import net.minecraft.core.registries.Registries;
 import net.minecraft.world.item.CreativeModeTabs;
 import net.minecraft.world.item.Item;
 import net.neoforged.api.distmarker.Dist;
@@ -10,9 +13,13 @@ import net.neoforged.fml.loading.FMLEnvironment;
 import net.neoforged.neoforge.common.NeoForge;
 import net.neoforged.neoforge.event.BuildCreativeModeTabContentsEvent;
 import net.neoforged.neoforge.event.entity.player.PlayerEvent;
+import net.neoforged.neoforge.event.tick.ServerTickEvent;
+import net.neoforged.neoforge.registries.DeferredHolder;
 import net.neoforged.neoforge.event.server.ServerStoppedEvent;
 import net.neoforged.neoforge.registries.DeferredItem;
 import net.neoforged.neoforge.registries.DeferredRegister;
+
+import java.util.UUID;
 
 @Mod(BlockPhone.ID)
 public class BlockPhone {
@@ -21,8 +28,17 @@ public class BlockPhone {
     public static final DeferredItem<Item> PHONE =
             ITEMS.register("phone", () -> new PhoneItem(new Item.Properties().stacksTo(1)));
 
+    public static final DeferredRegister<DataComponentType<?>> COMPONENTS =
+            DeferredRegister.create(Registries.DATA_COMPONENT_TYPE, ID);
+    /** Which phone this item is. Everything on the phone is stored under this id. */
+    public static final DeferredHolder<DataComponentType<?>, DataComponentType<UUID>> PHONE_ID =
+            COMPONENTS.register("phone_id", () -> DataComponentType.<UUID>builder()
+                    .persistent(UUIDUtil.CODEC).networkSynchronized(UUIDUtil.STREAM_CODEC).build());
+
     public BlockPhone(IEventBus modBus) {
         ITEMS.register(modBus);
+        COMPONENTS.register(modBus);
+        NeoForge.EVENT_BUS.addListener((ServerTickEvent.Post e) -> PhoneServer.tick(e.getServer()));
         modBus.addListener(Net::register);
         modBus.addListener((BuildCreativeModeTabContentsEvent e) -> {
             if (e.getTabKey() == CreativeModeTabs.TOOLS_AND_UTILITIES) e.accept(PHONE.get());
