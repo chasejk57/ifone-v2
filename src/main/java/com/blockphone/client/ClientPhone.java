@@ -41,8 +41,17 @@ public final class ClientPhone {
     static CompoundTag state = new CompoundTag();
     static String callState = "none", callName = "";
     static boolean video, front;
-    static String bannerTitle = "", bannerBody = "";
-    static long bannerAt;
+    static final class Note {
+        final String title, body, phone;
+        long at; // 0 until it has been on the phone's screen
+        Note(String title, String body, String phone) { this.title = title; this.body = body; this.phone = phone; }
+    }
+    static final List<Note> NOTES = new ArrayList<>();
+
+    static void note(String title, String body, String phone) {
+        NOTES.add(0, new Note(title, body, phone));
+        while (NOTES.size() > 3) NOTES.remove(NOTES.size() - 1);
+    }
     private static Consumer<String> afterShot;
     private static TextureTarget preview;
     private static boolean viewfinder;
@@ -93,15 +102,10 @@ public final class ClientPhone {
             }
             case "notify" -> {
                 ding(1.4f);
-                if (mc.screen instanceof PhoneScreen) {
-                    bannerTitle = data.getString("title");
-                    bannerBody = data.getString("body");
-                    bannerAt = System.currentTimeMillis();
-                    send("refresh");
-                } else {
-                    SystemToast.add(mc.getToasts(), new SystemToast.SystemToastId(4000L),
-                            Component.literal(data.getString("title")), Component.literal(data.getString("body")));
-                }
+                note(data.getString("title"), data.getString("body"), data.getString("phone"));
+                if (mc.screen instanceof PhoneScreen) send("refresh");
+                else SystemToast.add(mc.getToasts(), new SystemToast.SystemToastId(4000L),
+                        Component.literal(data.getString("title")), Component.literal(data.getString("body")));
             }
             case "close" -> {
                 if (mc.screen instanceof PhoneScreen) mc.setScreen(null);
@@ -327,6 +331,7 @@ public final class ClientPhone {
 
     private static void reset() {
         viewfinder(false, false);
+        NOTES.clear();
         callState = "none";
         remoteFrame = drop(remoteFrame);
         IMAGES.values().forEach(ClientPhone::drop);

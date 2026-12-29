@@ -9,6 +9,7 @@ import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.Items;
 import net.neoforged.fml.ModList;
 
 import java.nio.ByteBuffer;
@@ -94,12 +95,70 @@ public final class PhoneServer {
         ACTIVE.put(p.getUUID(), setUp(p, stack));
         UNLOCKED.remove(p.getUUID());
         sendState(p, true);
+        deliver(p);
+    }
+
+    private static final long PLAN = 30 * 24000L; // 30 in-game days
+
+    private static boolean active(MinecraftServer server, CompoundTag u) {
+        return u.getLong("paidUntil") > server.overworld().getGameTime();
+    }
+
+    /** Shows notifications that arrived while nobody was carrying the phone. */
+    private static void deliver(ServerPlayer p) {
+        UUID me = ACTIVE.get(p.getUUID());
+        PhoneData d = PhoneData.get(p.server);
+        CompoundTag u = d.user(me);
+        ListTag notes = PhoneData.list(u, "notes");
+        for (int i = notes.size() - 1; i >= 0; i--) {
+            CompoundTag stored = notes.getCompound(i);
+            if (!stored.getBoolean("unsent")) continue;
+            stored.remove("unsent");
+            CompoundTag n = stored.copy();
+            n.putString("phone", me.toString());
+            if (u.contains("pass")) n.putString("body", "Unlock to view");
+            Net.send(p, "notify", n);
+            d.setDirty();
+        }
+    }
+
+    private static void pay(ServerPlayer p, CompoundTag u, String carrier) {
+        if (!List.of("telus", "bell", "rogers").contains(carrier)) return;
+        if (active(p.server, u) && carrier.equals(u.getString("carrier"))) return;
+        for (int i = 0; i < p.getInventory().getContainerSize(); i++) {
+            ItemStack s = p.getInventory().getItem(i);
+            if (!s.is(Items.IRON_INGOT)) continue;
+            s.shrink(1);
+            u.putString("carrier", carrier);
+            u.putLong("paidUntil", p.server.overworld().getGameTime() + PLAN);
+            u.remove("warned");
+            return;
+        }
+        alert(p, "Plan", "You need 1 iron ingot");
+    }
+
+    /** The phone with this number, or null. */
+    private static UUID byNumber(PhoneData d, String number) {
+        if (number.isEmpty()) return null;
+        for (String key : d.users.getAllKeys())
+            if (d.users.getCompound(key).getString("number").equals(number)) return UUID.fromString(key);
+        return null;
     }
 
     /** Hang up or close the screen when a phone leaves someone's pockets. */
     static void tick(MinecraftServer server) {
         if (++ticks % 10 != 0) return;
         for (ServerPlayer p : server.getPlayerList().getPlayers()) {
+            for (ItemStack stack : phones(p)) {
+                UUID id = stack.get(BlockPhone.PHONE_ID.get());
+                if (id == null) continue;
+                PhoneData d = PhoneData.get(server);
+                CompoundTag u = d.user(id);
+                if (!u.contains("carrier") || u.getBoolean("warned") || active(server, u)) continue;
+                u.putBoolean("warned", true);
+                d.setDirty();
+                notify(server, id, "Plan expired", "Pay 1 iron to make calls");
+            }
             Call c = CALLS.get(p.getUUID());
             if (c != null) {
                 UUID mine = p.getUUID().equals(c.caller) ? c.callerPhone : c.calleePhone;
@@ -126,6 +185,11 @@ public final class PhoneServer {
         CompoundTag s = new CompoundTag();
         boolean locked = locked(p, d);
         s.putString("name", phoneName(d, me));
+        s.putString("id", me.toString());
+        s.putString("number", u.getString("number"));
+        s.putString("carrier", u.getString("carrier"));
+        long left = u.getLong("paidUntil") - p.server.overworld().getGameTime();
+        s.putInt("days", left > 0 ? (int) ((left + 23999) / 24000) : 0);
         s.putBoolean("open", open);
         s.putBoolean("locked", locked);
         s.putBoolean("hasPass", u.contains("pass"));
@@ -137,7 +201,6 @@ public final class PhoneServer {
             s.putString("apps", u.getString("apps"));
             s.put("photos", PhoneData.list(u, "photos").copy());
             s.put("snaps", PhoneData.list(u, "snaps").copy());
-            s.put("notes", PhoneData.list(u, "notes").copy());
             ListTag feed = d.posts.copy();
             for (int i = 0; i < feed.size(); i++) {
                 CompoundTag post = feed.getCompound(i);
@@ -155,6 +218,7 @@ public final class PhoneServer {
                     CompoundTag c = new CompoundTag();
                     c.putUUID("id", other);
                     c.putString("name", phoneName(d, other));
+                    c.putString("number", d.user(other).getString("number"));
                     online.add(c);
                 }
             }
@@ -186,7 +250,8 @@ public final class PhoneServer {
         while (notes.size() > 12) notes.remove(notes.size() - 1);
         d.setDirty();
         ServerPlayer p = holder(server, phone);
-        if (p == null) return;
+        if (p == null) { notes.getCompound(0).putBoolean("unsent", true); return; }
+        n.putString("phone", phone.toString());
         boolean unlocked = phone.equals(ACTIVE.get(p.getUUID())) && UNLOCKED.contains(p.getUUID());
         if (u.contains("pass") && !unlocked) n.putString("body", "Unlock to view");
         if (phones(p).size() > 1) n.putString("title", title + " - " + u.getString("name"));
@@ -251,10 +316,16 @@ public final class PhoneServer {
             case "wallpaperPhoto" -> { if (owns(u, "photos", in.getString("image"))) u.putString("wallpaperImage", in.getString("image")); }
             case "install" -> {
                 String app = in.getString("app");
-                if (List.of("snake", "2048", "tictactoe").contains(app) && !u.getString("apps").contains(app))
+                if (List.of("snake", "2048", "tictactoe", "blink", "gram").contains(app) && !u.getString("apps").contains(app))
                     u.putString("apps", u.getString("apps") + app + ",");
             }
-            case "clearNotes" -> u.remove("notes");
+            case "pay" -> pay(p, u, in.getString("carrier"));
+            case "number" -> {
+                String number = in.getString("number");
+                if (!active(server, u) || !u.getString("number").isEmpty() || !number.matches("\\d{10}")) return;
+                if (byNumber(d, number) != null) { alert(p, "Plan", "Number already taken"); return; }
+                u.putString("number", number);
+            }
             case "rename" -> {
                 String wanted = in.getString("name").strip();
                 if (wanted.isEmpty() || wanted.length() > 16) return;
@@ -297,7 +368,7 @@ public final class PhoneServer {
                     if (o == p) continue;
                     for (ItemStack stack : phones(o)) {
                         UUID other = stack.get(BlockPhone.PHONE_ID.get());
-                        if (other != null) notify(server, other, "Blockgram", name + " posted a photo");
+                        if (other != null && d.user(other).getString("apps").contains("gram")) notify(server, other, "Blockgram", name + " posted a photo");
                     }
                 }
             }
@@ -318,7 +389,7 @@ public final class PhoneServer {
             case "snap" -> {
                 if (!owns(u, "photos", in.getString("image"))) return;
                 UUID to = in.getUUID("to");
-                if (to.equals(me) || !d.users.contains(to.toString())) return;
+                if (to.equals(me) || !d.user(to).getString("apps").contains("blink")) return;
                 CompoundTag snap = new CompoundTag();
                 snap.putString("image", in.getString("image"));
                 snap.putString("from", name);
@@ -372,7 +443,7 @@ public final class PhoneServer {
             case "chat" -> {
                 UUID to = in.getUUID("to");
                 String text = cut(in.getString("text")).strip();
-                if (text.isEmpty() || to.equals(me) || !d.users.contains(to.toString())) return;
+                if (text.isEmpty() || to.equals(me) || !d.user(to).getString("apps").contains("blink")) return;
                 CompoundTag msg = new CompoundTag();
                 msg.putString("from", name);
                 msg.putUUID("fromId", me);
@@ -386,7 +457,15 @@ public final class PhoneServer {
                 notify(server, to, "Blink", name + ": " + text);
             }
             case "openChat" -> u.getCompound("unread").remove(in.getUUID("to").toString());
-            case "call" -> call(p, me, in.getUUID("to"), in.getBoolean("video"));
+            case "call" -> {
+                if (!active(server, u) || u.getString("number").isEmpty()) {
+                    alert(p, "Phone", "Get a plan and number first");
+                    return;
+                }
+                UUID to = byNumber(d, in.getString("number"));
+                if (to == null || !active(server, d.user(to))) alert(p, "Phone", "Number not in service");
+                else call(p, me, to, in.getBoolean("video"));
+            }
             default -> { return; }
         }
         d.setDirty();
@@ -398,7 +477,7 @@ public final class PhoneServer {
         CompoundTag unread = d.user(me).getCompound("unread");
         for (String key : d.users.getAllKeys()) {
             String name = d.users.getCompound(key).getString("name");
-            if (key.equals(me.toString()) || name.isEmpty()) continue;
+            if (key.equals(me.toString()) || name.isEmpty() || !d.users.getCompound(key).getString("apps").contains("blink")) continue;
             UUID id = UUID.fromString(key);
             CompoundTag pair = d.pair(me, id);
             CompoundTag f = new CompoundTag();

@@ -27,6 +27,7 @@ public class PhoneScreen extends Screen {
             {0xFF1D2B64, 0xFFF8CDDA}, {0xFF0F2027, 0xFF2C5364}, {0xFFFF512F, 0xFFF09819},
             {0xFF134E5E, 0xFF71B280}, {0xFF41295A, 0xFF2F0743}, {0xFF000000, 0xFF434343}};
     private static final String[][] GAMES = {{"snake", "Snake"}, {"2048", "2048"}, {"tictactoe", "XO"}};
+    private static final String[][] APPS = {{"blink", "Blink"}, {"gram", "Blockgram"}, GAMES[0], GAMES[1], GAMES[2]};
     private static final int[] FILTERS = {0, 0x40FF8800, 0x400066FF, 0x40FF44AA, 0x80000018};
     private static final String[] FILTER_NAMES = {"None", "Warm", "Cool", "Pink", "Night"};
 
@@ -51,7 +52,10 @@ public class PhoneScreen extends Screen {
     private long openedAt = now(), appAt, closeAt, pageAt, keypadAt, shakeAt, unlockAt, flashAt, switchAt, dropAt;
     private float iconX = W / 2f, iconY = H / 2f, closeFrom = 1;
     private double dragStart = -1;
-    private float drag;
+    private float drag, down;
+    private boolean fromBottom;
+    private Hit pressed;
+    private String dial = "";
     private CompoundTag seenState;
     private boolean wasLocked = state.getBoolean("locked");
 
@@ -172,6 +176,7 @@ public class PhoneScreen extends Screen {
     private void reset() {
         closeSnap();
         subPage("");
+        dial = "";
         tab = "camera";
         draft = "";
         caption = "";
@@ -318,16 +323,24 @@ public class PhoneScreen extends Screen {
     }
 
     private void banner() {
-        long age = now() - bannerAt;
-        if (age > 3500) return;
-        float shown = age < 3200 ? ease(bannerAt, 250) : 1 - (age - 3200) / 300f;
-        float y = lerp(-34, 17, shown);
-        g.pose().pushPose();
-        g.pose().translate(0, y, 200);
-        round(5, 0, W - 10, 27, 9, 0xF02C2C2E);
-        text(bannerTitle, 11, 5, 0xFFFFFFFF, 0.75f);
-        text(bannerBody, 11, 16, 0xFFD1D1D6, 0.65f);
-        g.pose().popPose();
+        boolean locked = state.getBoolean("locked");
+        if (locked && keypadUp) return;
+        NOTES.removeIf(n -> n.at != 0 && now() - n.at > 15300);
+        int k = 0;
+        for (Note n : new ArrayList<>(NOTES)) {
+            if (!n.phone.isEmpty() && !n.phone.equals(state.getString("id"))) continue;
+            if (n.at == 0) n.at = now();
+            long age = now() - n.at;
+            float shown = age < 15000 ? ease(n.at, 250) : 1 - (age - 15000) / 300f;
+            int y = (int) lerp(-34, (locked ? 105 : 17) + k++ * 29, shown);
+            g.pose().pushPose();
+            g.pose().translate(0, 0, 200);
+            round(5, y, W - 10, 27, 9, 0xF02C2C2E);
+            text(n.title, 11, y + 5, 0xFFFFFFFF, 0.75f);
+            text(n.body, 11, y + 16, 0xFFD1D1D6, 0.65f);
+            g.pose().popPose();
+            hit(5, y, W - 10, 27, () -> NOTES.remove(n)); // tap to dismiss
+        }
     }
 
     private void wallpaper(int x, int y, int w, int h, int r) {
@@ -396,14 +409,13 @@ public class PhoneScreen extends Screen {
 
     private void home() {
         wallpaper(0, 0, W, H, 18);
-        List<String[]> icons = new ArrayList<>(List.of(
-                new String[]{"photos", "Photos"}, new String[]{"store", "Store"},
-                new String[]{"settings", "Settings"}, new String[]{"alerts", "Alerts"}));
-        for (String[] game : GAMES) if (state.getString("apps").contains(game[0])) icons.add(game);
+        List<String[]> icons = new ArrayList<>(List.of(new String[]{"photos", "Photos"},
+                new String[]{"telus", "Telus"}, new String[]{"bell", "Bell"}, new String[]{"rogers", "Rogers"}));
+        for (String[] a : APPS) if (state.getString("apps").contains(a[0])) icons.add(a);
         for (int i = 0; i < icons.size(); i++)
             appIcon(icons.get(i)[0], icons.get(i)[1], 7 + i % 4 * 31, 24 + i / 4 * 36);
         round(4, H - 45, W - 8, 34, 12, 0x60FFFFFF);
-        String[] dock = {"phone", "blink", "gram", "camera"};
+        String[] dock = {"phone", "store", "camera", "settings"};
         for (int i = 0; i < 4; i++) appIcon(dock[i], "", 8 + i * 31, H - 40);
     }
 
@@ -434,7 +446,7 @@ public class PhoneScreen extends Screen {
             case "gram" -> gram();
             case "store" -> store();
             case "settings" -> settings();
-            case "alerts" -> alerts();
+            case "telus", "bell", "rogers" -> carrier();
             case "game" -> game.render(g, font, 6, 40);
         }
         g.pose().popPose();
@@ -459,23 +471,65 @@ public class PhoneScreen extends Screen {
             } else button(36, 222, 60, 22, "End", RED, () -> send("hangup"));
             return;
         }
-        title("Contacts");
-        ListTag online = list("online");
-        if (online.isEmpty()) text("Nobody else is online", 8, 42);
-        for (int i = 0; i < Math.min(9, online.size()); i++) {
-            CompoundTag c = online.getCompound(i);
-            int y = 38 + i * 22;
-            round(4, y, W - 8, 20, 7, card());
-            text(font.plainSubstrByWidth(c.getString("name"), 70), 10, y + 7);
-            button(70, y + 3, 26, 14, "Call", GREEN, () -> call(c.getUUID("id"), false));
-            button(99, y + 3, 26, 14, "Video", BLUE, () -> call(c.getUUID("id"), true));
+        if (page.equals("contacts")) {
+            back(() -> subPage(""));
+            text("Contacts", 42, 19);
+            int row = 0;
+            ListTag online = list("online");
+            for (int i = 0; i < online.size() && row < 9; i++) {
+                CompoundTag c = online.getCompound(i);
+                String number = c.getString("number");
+                if (number.isEmpty()) continue;
+                row(36 + row++ * 21, font.plainSubstrByWidth(c.getString("name"), 60), pretty(number),
+                        () -> { subPage(""); dial = number; });
+            }
+            if (row == 0) text("Nobody online has a number", 8, 42);
+            return;
         }
+        title("Phone");
+        String mine = state.getString("number");
+        center(mine.isEmpty() ? "No number: open a carrier app" : "My number " + pretty(mine), W / 2f, 34, GREY, 0.6f);
+        center(pretty(dial), W / 2f, 46, ink(), 1.1f);
+        keypad(58, digit -> { if (dial.length() < 10) dial += digit; });
+        button(10, 193, 52, 18, "Call", GREEN, () -> call(false));
+        button(70, 193, 52, 18, "Video", BLUE, () -> call(true));
+        button(10, 216, 52, 16, "Delete", GREY, () -> { if (!dial.isEmpty()) dial = dial.substring(0, dial.length() - 1); });
+        button(70, 216, 52, 16, "Contacts", GREY, () -> subPage("contacts"));
     }
 
-    private void call(UUID to, boolean withVideo) {
-        CompoundTag t = friendTag(to);
+    private void call(boolean withVideo) {
+        if (dial.length() != 10) return;
+        CompoundTag t = tag("number", dial);
         t.putBoolean("video", withVideo);
         send("call", t);
+    }
+
+    private static String pretty(String n) {
+        if (n.length() > 6) return "(" + n.substring(0, 3) + ") " + n.substring(3, 6) + "-" + n.substring(6);
+        return n;
+    }
+
+    // ---------------------------------------------------------------- carriers
+
+    private void carrier() {
+        title(app.substring(0, 1).toUpperCase() + app.substring(1));
+        boolean here = app.equals(state.getString("carrier")) && state.getInt("days") > 0;
+        String number = state.getString("number");
+        center(here ? "Active: " + state.getInt("days") + " days left" : "1 iron every 30 days", W / 2f, 38, ink(), 0.75f);
+        if (!here) {
+            button(26, 52, 80, 18, "Pay 1 iron", BLUE, () -> send("pay", tag("carrier", app)));
+            if (!number.isEmpty()) center("Your number: " + pretty(number), W / 2f, 80, GREY, 0.7f);
+        } else if (!number.isEmpty()) {
+            center(pretty(number), W / 2f, 60, ink(), 1.2f);
+        } else {
+            center("Choose a 10-digit number", W / 2f, 54, GREY, 0.7f);
+            center(pretty(dial), W / 2f, 70, ink(), 1.1f);
+            keypad(84, digit -> { if (dial.length() < 10) dial += digit; });
+            button(10, 222, 52, 17, "Delete", GREY, () -> { if (!dial.isEmpty()) dial = dial.substring(0, dial.length() - 1); });
+            button(70, 222, 52, 17, "Save", dial.length() == 10 ? GREEN : GREY, () -> {
+                if (dial.length() == 10) send("number", tag("number", dial));
+            });
+        }
     }
 
     // ---------------------------------------------------------------- camera and photos
@@ -534,9 +588,7 @@ public class PhoneScreen extends Screen {
         image(g, id, 6, 32, 120, 182);
         button(6, 220, 120, 17, "Set as Wallpaper", BLUE, () -> {
             send("wallpaperPhoto", tag("image", id));
-            bannerTitle = "Photos";
-            bannerBody = "Wallpaper changed";
-            bannerAt = now();
+            note("Photos", "Wallpaper changed", "");
         });
         button(6, 240, 120, 15, "Delete", RED, () -> {
             send("deletePhoto", tag("image", id));
@@ -680,8 +732,8 @@ public class PhoneScreen extends Screen {
 
     private void store() {
         title("App Store");
-        for (int i = 0; i < GAMES.length; i++) {
-            String[] entry = GAMES[i];
+        for (int i = 0; i < APPS.length; i++) {
+            String[] entry = APPS[i];
             boolean has = state.getString("apps").contains(entry[0]);
             int y = 40 + i * 34;
             round(4, y, W - 8, 30, 9, card());
@@ -691,19 +743,6 @@ public class PhoneScreen extends Screen {
                 if (has) launch(entry[0], 20, y + 15);
                 else send("install", tag("app", entry[0]));
             });
-        }
-    }
-
-    private void alerts() {
-        title("Alerts");
-        button(96, 19, 30, 13, "Clear", GREY, () -> send("clearNotes"));
-        ListTag notes = list("notes");
-        for (int i = 0; i < Math.min(8, notes.size()); i++) {
-            CompoundTag n = notes.getCompound(i);
-            int y = 38 + i * 26;
-            round(4, y, W - 8, 24, 8, card());
-            text(n.getString("title"), 10, y + 4);
-            text(n.getString("body"), 10, y + 14, GREY, 0.65f);
         }
     }
 
@@ -942,37 +981,41 @@ public class PhoneScreen extends Screen {
     @Override
     public boolean mouseClicked(double mx, double my, int button) {
         int x = (int) ((mx - left) / scale), y = (int) ((my - top) / scale);
-        // the bottom edge starts a swipe
-        if (y >= H - 9 && x >= 0 && x < W) {
-            dragStart = my;
-            return true;
-        }
+        fromBottom = y >= H - 9 && x >= 0 && x < W;
+        dragStart = my;
+        pressed = null;
+        if (fromBottom) return true;
         if (game != null && closeAt == 0) game.click(x - 6, y - 40);
         for (int i = hits.size() - 1; i >= 0; i--) {
             Hit h = hits.get(i);
             if (x >= h.x() && x < h.x() + h.w() && y >= h.y() && y < h.y() + h.h()) {
-                h.run().run();
-                return true;
+                pressed = h; // runs on release, unless this turns into a swipe
+                break;
             }
         }
-        // the lock screen can be swiped from anywhere
-        if (state.getBoolean("locked") && !keypadUp) dragStart = my;
         return true;
     }
 
     @Override
     public boolean mouseDragged(double mx, double my, int button, double dx, double dy) {
-        if (dragStart >= 0) drag = (float) Math.max(0, (dragStart - my) / scale);
+        if (dragStart < 0) return true;
+        float moved = (float) ((dragStart - my) / scale);
+        drag = fromBottom || state.getBoolean("locked") ? Math.max(0, moved) : 0;
+        down = Math.max(0, -moved);
         return true;
     }
 
     @Override
     public boolean mouseReleased(double mx, double my, int button) {
-        if (dragStart >= 0) {
-            if (drag > 35) swipeUp();
-            dragStart = -1;
-            drag = 0;
-        }
+        if (dragStart < 0) return true;
+        if (down > 35) {
+            if (!state.getBoolean("locked")) goHome(1);
+        } else if (drag > 35) swipeUp();
+        else if (drag < 8 && down < 8 && pressed != null) pressed.run().run();
+        dragStart = -1;
+        pressed = null;
+        drag = 0;
+        down = 0;
         return true;
     }
 
@@ -994,6 +1037,8 @@ public class PhoneScreen extends Screen {
             if (naming && !newName.isEmpty()) newName = newName.substring(0, newName.length() - 1);
             else if (chatWith != null && !draft.isEmpty()) draft = draft.substring(0, draft.length() - 1);
             else if (!picked.isEmpty() && !caption.isEmpty()) caption = caption.substring(0, caption.length() - 1);
+            else if ((app.equals("phone") || app.equals("telus") || app.equals("bell") || app.equals("rogers"))
+                    && !dial.isEmpty()) dial = dial.substring(0, dial.length() - 1);
             else if (!code.isEmpty()) code = code.substring(0, code.length() - 1);
         }
         if (chatWith != null && !draft.isBlank()
@@ -1013,6 +1058,8 @@ public class PhoneScreen extends Screen {
         if (app.equals("settings") && page.equals("name") && newName.length() < 16) newName += c;
         if (!picked.isEmpty() && caption.length() < 40) caption += c;
         if (chatWith != null && draft.length() < 40) draft += c;
+        if ((app.equals("phone") || app.equals("telus") || app.equals("bell") || app.equals("rogers"))
+                && c >= '0' && c <= '9' && dial.length() < 10) dial += c;
         return true;
     }
 }
