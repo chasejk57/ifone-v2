@@ -39,7 +39,7 @@ public class BlockPhone {
 
     public static final net.neoforged.neoforge.registries.DeferredBlock<DeviceBlock> DEMO = BLOCKS.register("demo_phone",
             () -> new DeviceBlock(net.minecraft.world.level.block.state.BlockBehaviour.Properties.of().strength(0.5f).noOcclusion(),
-                    "demo", net.minecraft.world.level.block.Block.box(5, 0, 3, 11, 1.5, 13)));
+                    "demo", net.minecraft.world.level.block.Block.box(4, 0, 4, 12, 15, 12)));
     public static final DeferredItem<net.minecraft.world.item.BlockItem> DEMO_ITEM = ITEMS.registerSimpleBlockItem(DEMO);
 
     public static final net.neoforged.neoforge.registries.DeferredBlock<DeviceBlock> LAPTOP = BLOCKS.register("laptop",

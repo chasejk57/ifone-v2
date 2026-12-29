@@ -239,6 +239,10 @@ public class PhoneScreen extends Screen {
             demo = false;
             state = new CompoundTag();
         }
+        var back = returnTo;
+        returnTo = null;
+        var mc = net.minecraft.client.Minecraft.getInstance();
+        if (back != null) mc.tell(() -> { if (mc.screen == null) mc.setScreen(back); });
     }
 
     private boolean cameraShowing() {
@@ -258,6 +262,12 @@ public class PhoneScreen extends Screen {
         // hide the world while a camera is open, so only the phone shows the picture
         if (camera) g.fillGradient(0, 0, width, height, 0xFF101014, 0xFF000000);
         else renderTransparentBackground(g);
+
+        if (demo && !startGame.isEmpty()) {
+            String id = startGame;
+            startGame = "";
+            launch(id, W / 2f, H / 2f);
+        }
 
         if (seenState != state) {
             seenState = state;

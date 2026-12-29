@@ -45,6 +45,16 @@ public final class ClientPhone {
     static CompoundTag state = new CompoundTag();
     static boolean demo; // a demo phone or laptop game window: nothing goes to the server
 
+    static String startGame = "";
+    static net.minecraft.client.gui.screens.Screen returnTo;
+
+    /** A game opened from the laptop; closing it goes back to the laptop. */
+    static void openGame(String id, net.minecraft.client.gui.screens.Screen from) {
+        startGame = id;
+        returnTo = from;
+        openDemo();
+    }
+
     static void openDemo() {
         demo = true;
         state = new CompoundTag();
