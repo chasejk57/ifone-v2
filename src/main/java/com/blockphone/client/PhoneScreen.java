@@ -1153,7 +1153,7 @@ public class PhoneScreen extends Screen {
             }
             text("Invite a player", 8, y + 3, GREY, 0.7f);
             y += 14;
-            ListTag online = list("online");
+            ListTag online = list("gamers");
             for (int i = 0; i < online.size() && y < 236; i++, y += 21) {
                 CompoundTag c = online.getCompound(i);
                 row(y, font.plainSubstrByWidth(c.getString("name"), 70), "Invite", () -> {

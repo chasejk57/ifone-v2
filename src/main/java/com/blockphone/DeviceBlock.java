@@ -44,7 +44,10 @@ public class DeviceBlock extends Block {
 
     @Override
     protected InteractionResult useWithoutItem(BlockState state, Level level, BlockPos pos, Player player, BlockHitResult hit) {
-        if (player instanceof ServerPlayer sp) Net.send(sp, screen, new CompoundTag());
+        if (player instanceof ServerPlayer sp) {
+            if (screen.equals("laptop")) PhoneServer.openLaptop(sp, pos);
+            else Net.send(sp, screen, new CompoundTag());
+        }
         return InteractionResult.sidedSuccess(level.isClientSide);
     }
 }

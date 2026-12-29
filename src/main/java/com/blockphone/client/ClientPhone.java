@@ -124,22 +124,24 @@ public final class ClientPhone {
         Minecraft mc = Minecraft.getInstance();
         switch (kind) {
             case "demo" -> openDemo();
-            case "laptop" -> mc.setScreen(new LaptopScreen());
             case "state" -> {
                 if (demo && !data.getBoolean("open")) return;
                 demo = false;
                 state = data;
-                if (data.getBoolean("open") && !(mc.screen instanceof PhoneScreen)) mc.setScreen(new PhoneScreen());
+                if (data.getBoolean("laptop")) {
+                    if (data.getBoolean("open") && !(mc.screen instanceof LaptopScreen)) mc.setScreen(new LaptopScreen());
+                } else if (data.getBoolean("open") && !(mc.screen instanceof PhoneScreen)) mc.setScreen(new PhoneScreen());
             }
             case "notify" -> {
                 ding(1.4f);
                 note(data.getString("title"), data.getString("body"), data.getString("phone"));
+                if (mc.screen instanceof LaptopScreen) send("refresh");
                 if (mc.screen instanceof PhoneScreen) send("refresh");
                 else SystemToast.add(mc.getToasts(), new SystemToast.SystemToastId(4000L),
                         Component.literal(data.getString("title")), Component.literal(data.getString("body")));
             }
             case "close" -> {
-                if (mc.screen instanceof PhoneScreen) mc.setScreen(null);
+                if (mc.screen instanceof PhoneScreen || mc.screen instanceof LaptopScreen) mc.setScreen(null);
                 state = new CompoundTag();
             }
             case "call" -> {

@@ -36,6 +36,63 @@ public final class PhoneServer {
     /** player -> the phone they have open */
     private static final Map<UUID, UUID> ACTIVE = new HashMap<>();
     private static int ticks;
+
+    /** A laptop someone is sitting at. It counts as one of their devices while they stay close. */
+    private record Seat(UUID device, BlockPos pos, String dim) { }
+    private static final Map<UUID, Seat> SEATS = new HashMap<>();
+
+    static void openLaptop(ServerPlayer p, BlockPos pos) {
+        PhoneData d = PhoneData.get(p.server);
+        String dim = p.level().dimension().location().toString();
+        UUID id = UUID.nameUUIDFromBytes(("laptop|" + dim + "|" + pos.asLong())
+                .getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        SEATS.values().removeIf(seat -> seat.device().equals(id)); // one person at a time
+        CompoundTag u = d.user(id);
+        if (u.getString("name").isEmpty()) {
+            Set<String> names = new HashSet<>();
+            for (String key : d.users.getAllKeys()) names.add(d.users.getCompound(key).getString("name"));
+            String base = p.getGameProfile().getName() + " Laptop", name = base;
+            for (int n = 2; names.contains(name); n++) name = base + " " + n;
+            u.putString("name", name);
+            d.setDirty();
+        }
+        SEATS.put(p.getUUID(), new Seat(id, pos.immutable(), dim));
+        ACTIVE.put(p.getUUID(), id);
+        UNLOCKED.remove(p.getUUID());
+        ONLINE.remove(p.getUUID());
+        sendState(p, true);
+        deliver(p);
+    }
+
+    private static boolean seated(ServerPlayer p, UUID device) {
+        Seat seat = SEATS.get(p.getUUID());
+        return seat != null && seat.device().equals(device)
+                && seat.dim().equals(p.level().dimension().location().toString())
+                && p.blockPosition().closerThan(seat.pos(), 8)
+                && p.level().getBlockState(seat.pos()).is(BlockPhone.LAPTOP.get());
+    }
+
+    /** Every phone and open laptop that can be invited to a game right now. */
+    private static ListTag gamers(MinecraftServer server, PhoneData d, UUID me) {
+        ListTag out = new ListTag();
+        for (ServerPlayer o : server.getPlayerList().getPlayers()) {
+            List<UUID> devices = new ArrayList<>();
+            for (ItemStack stack : phones(o)) {
+                UUID id = stack.get(BlockPhone.PHONE_ID.get());
+                if (id != null) devices.add(id);
+            }
+            Seat seat = SEATS.get(o.getUUID());
+            if (seat != null && seated(o, seat.device())) devices.add(seat.device());
+            for (UUID id : devices) {
+                if (id.equals(me) || !wifi(o, id)) continue;
+                CompoundTag t = new CompoundTag();
+                t.putUUID("id", id);
+                t.putString("name", phoneName(d, id));
+                out.add(t);
+            }
+        }
+        return out;
+    }
     private static final Map<UUID, Boolean> ONLINE = new HashMap<>();
     private static final Set<String> NEEDS_WIFI = Set.of("message", "newChat", "invite", "accept", "move", "call",
             "post", "like", "snap", "viewSnap", "story", "viewStory", "chat", "install", "buy");
@@ -186,12 +243,13 @@ public final class PhoneServer {
     private static final Map<UUID, Integer> FAILS = new HashMap<>();
     private static final Map<UUID, Long> WAIT = new HashMap<>();
 
-    static void reset() { DROPS.clear(); ONLINE.clear(); MATCHES.clear(); CALLS.clear(); UNLOCKED.clear(); ACTIVE.clear(); FAILS.clear(); WAIT.clear(); }
+    static void reset() { DROPS.clear(); ONLINE.clear(); MATCHES.clear(); CALLS.clear(); UNLOCKED.clear(); ACTIVE.clear(); SEATS.clear(); FAILS.clear(); WAIT.clear(); }
 
     static void logout(Player p) {
         if (p instanceof ServerPlayer sp) hangUp(sp);
         UNLOCKED.remove(p.getUUID());
         ACTIVE.remove(p.getUUID());
+        SEATS.remove(p.getUUID());
     }
 
     // ---- which phone is which
@@ -208,7 +266,8 @@ public final class PhoneServer {
     }
 
     private static boolean carries(ServerPlayer p, UUID phone) {
-        return phone != null && phones(p).stream().anyMatch(s -> phone.equals(s.get(BlockPhone.PHONE_ID.get())));
+        return phone != null && (seated(p, phone)
+                || phones(p).stream().anyMatch(s -> phone.equals(s.get(BlockPhone.PHONE_ID.get()))));
     }
 
     /** Whoever is carrying this phone right now, or null. */
@@ -346,6 +405,7 @@ public final class PhoneServer {
         boolean locked = locked(p, d);
         s.putString("name", phoneName(d, me));
         s.putString("id", me.toString());
+        s.putBoolean("laptop", seated(p, me));
         s.putString("number", u.getString("number"));
         s.putBoolean("wifi", wifi(p, me));
         s.putBoolean("data", mobile(p.server, u));
@@ -391,6 +451,7 @@ public final class PhoneServer {
                 }
             }
             s.put("online", online);
+            s.put("gamers", gamers(p.server, d, me));
             s.put("friends", friends(p.server, d, me));
             extras(d, me, s);
             d.expireStories();
