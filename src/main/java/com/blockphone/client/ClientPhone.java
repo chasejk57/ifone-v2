@@ -43,6 +43,15 @@ import java.util.function.Consumer;
 
 public final class ClientPhone {
     static CompoundTag state = new CompoundTag();
+    static boolean demo; // a demo phone or laptop game window: nothing goes to the server
+
+    static void openDemo() {
+        demo = true;
+        state = new CompoundTag();
+        state.putBoolean("demo", true);
+        state.putString("apps", "snake,2048,tictactoe,chess,checkers,connect4,");
+        Minecraft.getInstance().setScreen(new PhoneScreen());
+    }
     static String callState = "none", callName = "";
     static boolean video, front;
     static final class Note {
@@ -95,6 +104,7 @@ public final class ClientPhone {
     }
 
     static void send(String kind, CompoundTag data) {
+        if (demo && !kind.equals("hangup") && !kind.equals("answer") && !kind.equals("frame")) return;
         PacketDistributor.sendToServer(new Net.Action(kind, data));
     }
 
@@ -103,7 +113,11 @@ public final class ClientPhone {
     public static void handle(String kind, CompoundTag data) {
         Minecraft mc = Minecraft.getInstance();
         switch (kind) {
+            case "demo" -> openDemo();
+            case "laptop" -> mc.setScreen(new LaptopScreen());
             case "state" -> {
+                if (demo && !data.getBoolean("open")) return;
+                demo = false;
                 state = data;
                 if (data.getBoolean("open") && !(mc.screen instanceof PhoneScreen)) mc.setScreen(new PhoneScreen());
             }

@@ -235,6 +235,10 @@ public class PhoneScreen extends Screen {
     public void removed() {
         closeSnap();
         viewfinder(false, false);
+        if (demo) {
+            demo = false;
+            state = new CompoundTag();
+        }
     }
 
     private boolean cameraShowing() {
@@ -266,7 +270,7 @@ public class PhoneScreen extends Screen {
 
         // an incoming call brings up the call screen
         if (!callState.equals("ringing")) rang = false;
-        else if (!rang && !state.getBoolean("locked")) {
+        else if (!rang && !demo && !state.getBoolean("locked")) {
             rang = true;
             launch("phone", 20, H - 28);
         }
@@ -436,10 +440,12 @@ public class PhoneScreen extends Screen {
 
     private void home() {
         wallpaper(0, 0, W, H, 18);
-        List<String[]> icons = new ArrayList<>(List.of(new String[]{"store", "Store"}, new String[]{"map", "Map"}, new String[]{"settings", "Settings"}));
+        List<String[]> icons = new ArrayList<>();
+        if (!demo) icons.addAll(List.of(new String[]{"store", "Store"}, new String[]{"map", "Map"}, new String[]{"settings", "Settings"}));
         for (String[] a : APPS) if (state.getString("apps").contains(a[0])) icons.add(a);
         for (int i = 0; i < icons.size(); i++)
             appIcon(icons.get(i)[0], icons.get(i)[1], 7 + i % 4 * 31, 24 + i / 4 * 36);
+        if (demo) return; // demo phones have games only
         round(4, H - 45, W - 8, 34, 12, 0x60FFFFFF);
         String[] dock = {"phone", "messages", "camera", "photos"};
         for (int i = 0; i < 4; i++) appIcon(dock[i], "", 8 + i * 31, H - 40);
@@ -1149,7 +1155,7 @@ public class PhoneScreen extends Screen {
         } else {
             title(name);
             icon(app, W / 2 - 28, 50, 56);
-            button(16, 132, 100, 26, "Play Online", BLUE, () -> subPage("online"));
+            if (!demo) button(16, 132, 100, 26, "Play Online", BLUE, () -> subPage("online"));
             button(16, 166, 100, 26, "Play Offline", GREEN, () -> subPage("levels"));
         }
     }

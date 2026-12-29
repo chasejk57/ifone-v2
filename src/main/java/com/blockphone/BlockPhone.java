@@ -37,6 +37,16 @@ public class BlockPhone {
             () -> new CrateBlock(net.minecraft.world.level.block.state.BlockBehaviour.Properties.of().strength(1f)
                     .sound(net.minecraft.world.level.block.SoundType.WOOD)));
 
+    public static final net.neoforged.neoforge.registries.DeferredBlock<DeviceBlock> DEMO = BLOCKS.register("demo_phone",
+            () -> new DeviceBlock(net.minecraft.world.level.block.state.BlockBehaviour.Properties.of().strength(0.5f).noOcclusion(),
+                    "demo", net.minecraft.world.level.block.Block.box(5, 0, 3, 11, 1.5, 13)));
+    public static final DeferredItem<net.minecraft.world.item.BlockItem> DEMO_ITEM = ITEMS.registerSimpleBlockItem(DEMO);
+
+    public static final net.neoforged.neoforge.registries.DeferredBlock<DeviceBlock> LAPTOP = BLOCKS.register("laptop",
+            () -> new DeviceBlock(net.minecraft.world.level.block.state.BlockBehaviour.Properties.of().strength(0.5f).noOcclusion(),
+                    "laptop", net.minecraft.world.level.block.Block.box(1, 0, 1, 15, 10, 15)));
+    public static final DeferredItem<net.minecraft.world.item.BlockItem> LAPTOP_ITEM = ITEMS.registerSimpleBlockItem(LAPTOP);
+
     public static final DeferredRegister<DataComponentType<?>> COMPONENTS =
             DeferredRegister.create(Registries.DATA_COMPONENT_TYPE, ID);
     /** Which phone this item is. Everything on the phone is stored under this id. */
@@ -50,7 +60,7 @@ public class BlockPhone {
         TABS.register("phones", () -> net.minecraft.world.item.CreativeModeTab.builder()
                 .title(net.minecraft.network.chat.Component.translatable("itemGroup.blockphone"))
                 .icon(() -> new net.minecraft.world.item.ItemStack(PHONE.get()))
-                .displayItems((params, out) -> { out.accept(PHONE.get()); out.accept(ROUTER_ITEM.get()); out.accept(VillageStore.WORKBENCH_ITEM.get()); }).build());
+                .displayItems((params, out) -> { out.accept(PHONE.get()); out.accept(ROUTER_ITEM.get()); out.accept(VillageStore.WORKBENCH_ITEM.get()); out.accept(LAPTOP_ITEM.get()); }).build());
     }
 
     public BlockPhone(IEventBus modBus) {

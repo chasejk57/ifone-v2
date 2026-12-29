@@ -1,0 +1,1 @@
+{"variants": {"facing=north": {"model": "blockphone:block/demo_phone", "y": 0}, "facing=east": {"model": "blockphone:block/demo_phone", "y": 90}, "facing=south": {"model": "blockphone:block/demo_phone", "y": 180}, "facing=west": {"model": "blockphone:block/demo_phone", "y": 270}}}
