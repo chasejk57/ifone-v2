@@ -34,7 +34,8 @@ public class PhoneScreen extends Screen {
             {0xFF134E5E, 0xFF71B280}, {0xFF41295A, 0xFF2F0743}, {0xFF000000, 0xFF434343}};
     private static final String[][] GAMES = {{"snake", "Snake"}, {"2048", "2048"}, {"tictactoe", "XO"}};
     private static final String[][] APPS = {{"blink", "Blink"}, {"gram", "Blockgram"}, GAMES[0], GAMES[1], GAMES[2],
-            {"chess", "Chess"}, {"checkers", "Checkers"}, {"connect4", "Connect 4"}};
+            {"chess", "Chess"}, {"checkers", "Checkers"}, {"connect4", "Connect 4"},
+            {"telus", "Telus"}, {"bell", "Bell"}, {"rogers", "Rogers"}};
     private static final String[] LEVELS = {"Super Easy", "Easy", "Medium", "Hard", "Super Hard"};
     private static final int[] FILTERS = {0, 0x40FF8800, 0x400066FF, 0x40FF44AA, 0x80000018};
     private static final String[] FILTER_NAMES = {"None", "Warm", "Cool", "Pink", "Night"};
@@ -428,8 +429,7 @@ public class PhoneScreen extends Screen {
 
     private void home() {
         wallpaper(0, 0, W, H, 18);
-        List<String[]> icons = new ArrayList<>(List.of(new String[]{"store", "Store"}, new String[]{"map", "Map"}, new String[]{"settings", "Settings"},
-                new String[]{"telus", "Telus"}, new String[]{"bell", "Bell"}, new String[]{"rogers", "Rogers"}));
+        List<String[]> icons = new ArrayList<>(List.of(new String[]{"store", "Store"}, new String[]{"map", "Map"}, new String[]{"settings", "Settings"}));
         for (String[] a : APPS) if (state.getString("apps").contains(a[0])) icons.add(a);
         for (int i = 0; i < icons.size(); i++)
             appIcon(icons.get(i)[0], icons.get(i)[1], 7 + i % 4 * 31, 24 + i / 4 * 36);
@@ -510,7 +510,7 @@ public class PhoneScreen extends Screen {
         }
         title("Phone");
         String mine = state.getString("number");
-        center(mine.isEmpty() ? "No number: open a carrier app" : "My number " + pretty(mine), W / 2f, 34, GREY, 0.6f);
+        center(mine.isEmpty() ? "No number: get a carrier app" : "My number " + pretty(mine), W / 2f, 34, GREY, 0.6f);
         center(pretty(dial), W / 2f, 46, ink(), 1.1f);
         keypad(58, digit -> { if (dial.length() < 10) dial += digit; });
         button(10, 193, 52, 18, "Call", GREEN, () -> call(false));
@@ -754,7 +754,7 @@ public class PhoneScreen extends Screen {
 
     private void store() {
         title("App Store");
-        if (APPS.length > 5) button(92, 19, 34, 13, "More", GREY, () -> index = 1 - index);
+        if (APPS.length > 5) button(92, 19, 34, 13, "More", GREY, () -> index = (index + 1) % ((APPS.length + 4) / 5));
         for (int i = 0; i < Math.min(5, APPS.length - index * 5); i++) {
             String[] entry = APPS[index * 5 + i];
             boolean has = state.getString("apps").contains(entry[0]);

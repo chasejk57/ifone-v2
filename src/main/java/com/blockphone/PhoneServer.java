@@ -321,7 +321,7 @@ public final class PhoneServer {
             case "wallpaperPhoto" -> { if (owns(u, "photos", in.getString("image"))) u.putString("wallpaperImage", in.getString("image")); }
             case "install" -> {
                 String app = in.getString("app");
-                if (List.of("snake", "2048", "tictactoe", "blink", "gram", "chess", "checkers", "connect4").contains(app) && !u.getString("apps").contains(app))
+                if (List.of("snake", "2048", "tictactoe", "blink", "gram", "chess", "checkers", "connect4", "telus", "bell", "rogers").contains(app) && !u.getString("apps").contains(app))
                     u.putString("apps", u.getString("apps") + app + ",");
             }
             case "uninstall" -> u.putString("apps", u.getString("apps").replace(in.getString("app") + ",", ""));
