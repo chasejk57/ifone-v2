@@ -19,6 +19,7 @@ public class PhoneData extends SavedData {
     CompoundTag pairs = new CompoundTag();   // "uuidA|uuidB" -> chat and streak
     ListTag stories = new ListTag();         // last 24 real hours
     ListTag chats = new ListTag();           // Messages app
+    ListTag routers = new ListTag();         // Wi-Fi plans
 
     static PhoneData get(MinecraftServer server) {
         return server.overworld().getDataStorage()
@@ -33,6 +34,7 @@ public class PhoneData extends SavedData {
         d.pairs = tag.getCompound("pairs");
         d.stories = tag.getList("stories", Tag.TAG_COMPOUND);
         d.chats = tag.getList("chats", Tag.TAG_COMPOUND);
+        d.routers = tag.getList("routers", Tag.TAG_COMPOUND);
         return d;
     }
 
@@ -45,6 +47,7 @@ public class PhoneData extends SavedData {
         tag.put("pairs", pairs);
         tag.put("stories", stories);
         tag.put("chats", chats);
+        tag.put("routers", routers);
         return tag;
     }
 

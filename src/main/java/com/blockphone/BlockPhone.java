@@ -28,6 +28,11 @@ public class BlockPhone {
     public static final DeferredItem<Item> PHONE =
             ITEMS.register("phone", () -> new PhoneItem(new Item.Properties().stacksTo(1)));
 
+    public static final DeferredRegister.Blocks BLOCKS = DeferredRegister.createBlocks(ID);
+    public static final net.neoforged.neoforge.registries.DeferredBlock<net.minecraft.world.level.block.Block> ROUTER =
+            BLOCKS.registerSimpleBlock("router", net.minecraft.world.level.block.state.BlockBehaviour.Properties.of().strength(1.5f));
+    public static final DeferredItem<net.minecraft.world.item.BlockItem> ROUTER_ITEM = ITEMS.registerSimpleBlockItem(ROUTER);
+
     public static final DeferredRegister<DataComponentType<?>> COMPONENTS =
             DeferredRegister.create(Registries.DATA_COMPONENT_TYPE, ID);
     /** Which phone this item is. Everything on the phone is stored under this id. */
@@ -41,11 +46,12 @@ public class BlockPhone {
         TABS.register("phones", () -> net.minecraft.world.item.CreativeModeTab.builder()
                 .title(net.minecraft.network.chat.Component.translatable("itemGroup.blockphone"))
                 .icon(() -> new net.minecraft.world.item.ItemStack(PHONE.get()))
-                .displayItems((params, out) -> out.accept(PHONE.get())).build());
+                .displayItems((params, out) -> { out.accept(PHONE.get()); out.accept(ROUTER_ITEM.get()); }).build());
     }
 
     public BlockPhone(IEventBus modBus) {
         TABS.register(modBus);
+        BLOCKS.register(modBus);
         ITEMS.register(modBus);
         COMPONENTS.register(modBus);
         NeoForge.EVENT_BUS.addListener((ServerTickEvent.Post e) -> PhoneServer.tick(e.getServer()));

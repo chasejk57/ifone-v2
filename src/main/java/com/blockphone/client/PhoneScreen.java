@@ -234,6 +234,7 @@ public class PhoneScreen extends Screen {
     }
 
     private boolean cameraShowing() {
+        if (app.equals("blink") && !state.getBoolean("wifi")) return false;
         if (state.getBoolean("locked") || closeAt != 0 || picker != null) return false;
         if (app.equals("camera")) return true;
         return app.equals("blink") && tab.equals("camera") && picked.isEmpty() && viewing.isEmpty() && chatWith == null;
@@ -339,6 +340,8 @@ public class PhoneScreen extends Screen {
         round(W / 2 - 19, 3, 38, 11, 5, 0xFF000000);
         for (int i = 0; i < 4; i++) g.fill(W - 34 + i * 3, 11 - i * 2, W - 32 + i * 3, 12, color);
         round(W - 20, 6, 13, 6, 2, color);
+        if (state.getBoolean("wifi"))
+            for (int i = 0; i < 3; i++) g.fill(W - 47 + i * 2, 5 + i * 3, W - 38 - i * 2, 6 + i * 3, color);
         g.fill(W - 6, 8, W - 5, 10, color);
     }
 
@@ -457,6 +460,7 @@ public class PhoneScreen extends Screen {
             picker = null;
             use.accept(id);
         }, () -> picker = null);
+        else if (!state.getBoolean("wifi") && needsWifi()) noWifi();
         else switch (app) {
             case "phone" -> phone();
             case "camera" -> camera();
@@ -472,6 +476,18 @@ public class PhoneScreen extends Screen {
             case "game" -> game.render(g, font, 6, 40);
         }
         g.pose().popPose();
+    }
+
+    private boolean needsWifi() {
+        if (app.equals("phone")) return callState.equals("none");
+        return app.equals("blink") || app.equals("gram") || app.equals("messages")
+                || page.equals("online") || page.equals("match");
+    }
+
+    private void noWifi() {
+        back(() -> goHome(1));
+        center("No Wi-Fi", W / 2f, 100, ink(), 1.4f);
+        center("Get near a working router", W / 2f, 122, GREY, 0.7f);
     }
 
     // ---------------------------------------------------------------- phone
@@ -534,7 +550,16 @@ public class PhoneScreen extends Screen {
     // ---------------------------------------------------------------- carriers
 
     private void carrier() {
-        title(app.substring(0, 1).toUpperCase() + app.substring(1));
+        String name = app.substring(0, 1).toUpperCase() + app.substring(1);
+        if (page.equals("wifi")) { wifiPage(); return; }
+        if (!page.equals("number")) {
+            title(name);
+            row(42, "Phone Number", ">", () -> subPage("number"));
+            row(66, "Wi-Fi", ">", () -> { subPage("wifi"); send("refresh"); });
+            return;
+        }
+        back(() -> subPage(""));
+        text("Number", 42, 19);
         boolean here = app.equals(state.getString("carrier")) && state.getInt("days") > 0;
         String number = state.getString("number");
         center(here ? "Active: " + state.getInt("days") + " days left" : "1 iron every 30 days", W / 2f, 38, ink(), 0.75f);
@@ -552,6 +577,26 @@ public class PhoneScreen extends Screen {
                 if (dial.length() == 10) send("number", tag("number", dial));
             });
         }
+    }
+
+    private void wifiPage() {
+        back(() -> subPage(""));
+        text("Wi-Fi", 42, 19);
+        int days = state.getInt("router");
+        if (days < 0) {
+            center("Place a router and", W / 2f, 60, ink(), 0.8f);
+            center("stand next to it", W / 2f, 72, ink(), 0.8f);
+            button(26, 92, 80, 18, "Check Again", GREY, () -> send("refresh"));
+            return;
+        }
+        center(days > 0 ? "Router active: " + days + " days" : "Router needs a plan", W / 2f, 44, ink(), 0.75f);
+        button(10, 62, 112, 24, "3 iron / 30 days", BLUE, () -> send("wifi", new CompoundTag()));
+        button(10, 92, 112, 24, "20 iron / 365 days", GREEN, () -> {
+            CompoundTag t = new CompoundTag();
+            t.putBoolean("year", true);
+            send("wifi", t);
+        });
+        center("Range: 48 blocks", W / 2f, 126, GREY, 0.7f);
     }
 
     // ---------------------------------------------------------------- camera and photos

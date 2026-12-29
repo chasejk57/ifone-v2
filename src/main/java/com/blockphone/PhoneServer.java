@@ -10,6 +10,7 @@ import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
+import net.minecraft.core.BlockPos;
 import net.neoforged.fml.ModList;
 
 import java.nio.ByteBuffer;
@@ -34,10 +35,70 @@ public final class PhoneServer {
     /** player -> the phone they have open */
     private static final Map<UUID, UUID> ACTIVE = new HashMap<>();
     private static int ticks;
+    private static final Map<UUID, Boolean> ONLINE = new HashMap<>();
+    private static final Set<String> NEEDS_WIFI = Set.of("message", "newChat", "invite", "accept", "move", "call",
+            "post", "like", "snap", "viewSnap", "story", "viewStory", "chat", "install");
+
+    private static CompoundTag router(PhoneData d, ServerPlayer p, BlockPos pos) {
+        String dim = p.level().dimension().location().toString();
+        for (int i = 0; i < d.routers.size(); i++) {
+            CompoundTag r = d.routers.getCompound(i);
+            if (r.getLong("pos") == pos.asLong() && r.getString("dim").equals(dim)) return r;
+        }
+        return null;
+    }
+
+    /** Within 48 blocks of a router that has a paid plan. */
+    private static boolean wifi(ServerPlayer p) {
+        PhoneData d = PhoneData.get(p.server);
+        long now = p.server.overworld().getGameTime();
+        for (int i = 0; i < d.routers.size(); i++) {
+            CompoundTag r = d.routers.getCompound(i);
+            BlockPos pos = BlockPos.of(r.getLong("pos"));
+            if (r.getLong("until") > now && r.getString("dim").equals(p.level().dimension().location().toString())
+                    && p.blockPosition().closerThan(pos, 48) && p.level().getBlockState(pos).is(BlockPhone.ROUTER.get()))
+                return true;
+        }
+        return false;
+    }
+
+    /** A router block the player is standing next to, or null. */
+    private static BlockPos nearRouter(ServerPlayer p) {
+        BlockPos at = p.blockPosition();
+        for (BlockPos pos : BlockPos.betweenClosed(at.offset(-6, -4, -6), at.offset(6, 4, 6)))
+            if (p.level().getBlockState(pos).is(BlockPhone.ROUTER.get())) return pos.immutable();
+        return null;
+    }
+
+    private static void payWifi(ServerPlayer p, PhoneData d, boolean year) {
+        BlockPos pos = nearRouter(p);
+        if (pos == null) { alert(p, "Wi-Fi", "Stand next to your router"); return; }
+        int cost = year ? 20 : 3;
+        int iron = 0;
+        for (int i = 0; i < p.getInventory().getContainerSize(); i++)
+            if (p.getInventory().getItem(i).is(Items.IRON_INGOT)) iron += p.getInventory().getItem(i).getCount();
+        if (iron < cost) { alert(p, "Wi-Fi", "You need " + cost + " iron ingots"); return; }
+        for (int i = 0; i < p.getInventory().getContainerSize() && cost > 0; i++) {
+            ItemStack s = p.getInventory().getItem(i);
+            if (!s.is(Items.IRON_INGOT)) continue;
+            int take = Math.min(cost, s.getCount());
+            s.shrink(take);
+            cost -= take;
+        }
+        CompoundTag r = router(d, p, pos);
+        if (r == null) {
+            r = new CompoundTag();
+            r.putString("dim", p.level().dimension().location().toString());
+            r.putLong("pos", pos.asLong());
+            d.routers.add(r);
+        }
+        long from = Math.max(r.getLong("until"), p.server.overworld().getGameTime()); // extends a running plan
+        r.putLong("until", from + (year ? 365 : 30) * 24000L);
+    }
     private static final Map<UUID, Integer> FAILS = new HashMap<>();
     private static final Map<UUID, Long> WAIT = new HashMap<>();
 
-    static void reset() { MATCHES.clear(); CALLS.clear(); UNLOCKED.clear(); ACTIVE.clear(); FAILS.clear(); WAIT.clear(); }
+    static void reset() { ONLINE.clear(); MATCHES.clear(); CALLS.clear(); UNLOCKED.clear(); ACTIVE.clear(); FAILS.clear(); WAIT.clear(); }
 
     static void logout(Player p) {
         if (p instanceof ServerPlayer sp) hangUp(sp);
@@ -114,9 +175,10 @@ public final class PhoneServer {
         PhoneData d = PhoneData.get(p.server);
         CompoundTag u = d.user(me);
         ListTag notes = PhoneData.list(u, "notes");
+        boolean online = wifi(p);
         for (int i = notes.size() - 1; i >= 0; i--) {
             CompoundTag stored = notes.getCompound(i);
-            if (!stored.getBoolean("unsent")) continue;
+            if (!stored.getBoolean("unsent") || (!online && !stored.getString("title").equals("Plan expired"))) continue;
             stored.remove("unsent");
             CompoundTag n = stored.copy();
             n.putString("phone", me.toString());
@@ -166,9 +228,16 @@ public final class PhoneServer {
             Call c = CALLS.get(p.getUUID());
             if (c != null) {
                 UUID mine = p.getUUID().equals(c.caller) ? c.callerPhone : c.calleePhone;
-                if (!carries(p, mine)) hangUp(p);
+                if (!carries(p, mine) || !wifi(p)) hangUp(p);
             }
             UUID open = ACTIVE.get(p.getUUID());
+            if (open != null && carries(p, open)) {
+                boolean online = wifi(p);
+                if (!Boolean.valueOf(online).equals(ONLINE.put(p.getUUID(), online))) {
+                    sendState(p, false);
+                    if (online) deliver(p);
+                }
+            }
             if (open != null && !carries(p, open)) {
                 ACTIVE.remove(p.getUUID());
                 UNLOCKED.remove(p.getUUID());
@@ -191,6 +260,11 @@ public final class PhoneServer {
         s.putString("name", phoneName(d, me));
         s.putString("id", me.toString());
         s.putString("number", u.getString("number"));
+        s.putBoolean("wifi", wifi(p));
+        BlockPos near = nearRouter(p);
+        CompoundTag r = near == null ? null : router(d, p, near);
+        long wifiLeft = r == null ? 0 : r.getLong("until") - p.server.overworld().getGameTime();
+        s.putInt("router", near == null ? -1 : (int) ((Math.max(0, wifiLeft) + 23999) / 24000));
         s.putString("carrier", u.getString("carrier"));
         long left = u.getLong("paidUntil") - p.server.overworld().getGameTime();
         s.putInt("days", left > 0 ? (int) ((left + 23999) / 24000) : 0);
@@ -255,7 +329,10 @@ public final class PhoneServer {
         while (notes.size() > 12) notes.remove(notes.size() - 1);
         d.setDirty();
         ServerPlayer p = holder(server, phone);
-        if (p == null) { notes.getCompound(0).putBoolean("unsent", true); return; }
+        if (p == null || (!title.equals("Plan expired") && !wifi(p))) {
+            notes.getCompound(0).putBoolean("unsent", true); // shown once the phone is online
+            return;
+        }
         n.putString("phone", phone.toString());
         boolean unlocked = phone.equals(ACTIVE.get(p.getUUID())) && UNLOCKED.contains(p.getUUID());
         if (u.contains("pass") && !unlocked) n.putString("body", "Unlock to view");
@@ -297,6 +374,11 @@ public final class PhoneServer {
         PhoneData d = PhoneData.get(server);
         CompoundTag u = d.user(me);
         String name = phoneName(d, me);
+        if (NEEDS_WIFI.contains(kind) && !wifi(p)
+                && !(kind.equals("install") && List.of("telus", "bell", "rogers").contains(in.getString("app")))) {
+            alert(p, "No Wi-Fi", "Get near a working router");
+            return;
+        }
         if (kind.equals("unlock")) { unlock(p, me, u, in.getString("code")); return; }
         if (locked(p, d)) {
             // the lock screen still shows the wallpaper
@@ -325,6 +407,7 @@ public final class PhoneServer {
                     u.putString("apps", u.getString("apps") + app + ",");
             }
             case "uninstall" -> u.putString("apps", u.getString("apps").replace(in.getString("app") + ",", ""));
+            case "wifi" -> payWifi(p, d, in.getBoolean("year"));
             case "pay" -> pay(p, u, in.getString("carrier"));
             case "number" -> {
                 String number = in.getString("number");
@@ -503,6 +586,7 @@ public final class PhoneServer {
                 }
                 UUID to = byNumber(d, in.getString("number"));
                 if (to == null || !active(server, d.user(to))) alert(p, "Phone", "Number not in service");
+                else if (holder(server, to) == null || !wifi(holder(server, to))) alert(p, "Phone", "They have no Wi-Fi");
                 else call(p, me, to, in.getBoolean("video"));
             }
             default -> { return; }
