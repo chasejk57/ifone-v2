@@ -50,11 +50,12 @@ public class BlockPhone {
         TABS.register("phones", () -> net.minecraft.world.item.CreativeModeTab.builder()
                 .title(net.minecraft.network.chat.Component.translatable("itemGroup.blockphone"))
                 .icon(() -> new net.minecraft.world.item.ItemStack(PHONE.get()))
-                .displayItems((params, out) -> { out.accept(PHONE.get()); out.accept(ROUTER_ITEM.get()); }).build());
+                .displayItems((params, out) -> { out.accept(PHONE.get()); out.accept(ROUTER_ITEM.get()); out.accept(VillageStore.WORKBENCH_ITEM.get()); }).build());
     }
 
     public BlockPhone(IEventBus modBus) {
         TABS.register(modBus);
+        VillageStore.init(modBus); // before BLOCKS and ITEMS register
         BLOCKS.register(modBus);
         ITEMS.register(modBus);
         COMPONENTS.register(modBus);
