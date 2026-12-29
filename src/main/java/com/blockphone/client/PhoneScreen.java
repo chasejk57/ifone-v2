@@ -707,6 +707,9 @@ public class PhoneScreen extends Screen {
             case "display" -> displaySettings();
             case "name" -> nameSettings();
             case "wifi" -> wifiSettings();
+            case "bluetooth" -> bluetoothSettings();
+            case "hotspot" -> hotspotSettings();
+            case "hotpass" -> entryPage("Password", "Save", "hotspot", () -> send("hotspotPass", tag("text", entry)));
             case "wifipass" -> entryPage("Password", "Join", "wifi", () -> {
                 CompoundTag t = tag("key", netKey);
                 t.putString("pass", entry);
@@ -718,6 +721,8 @@ public class PhoneScreen extends Screen {
                 row(63, "Passcode", ">", () -> subPage("passcode"));
                 row(84, "Display & Brightness", ">", () -> subPage("display"));
                 row(126, "Wi-Fi", state.getBoolean("wifiOff") ? "Off" : ">", () -> { subPage("wifi"); send("refresh"); });
+                row(147, "Bluetooth", state.getBoolean("btOff") ? "Off" : ">", () -> { subPage("bluetooth"); send("refresh"); });
+                row(168, "Personal Hotspot", state.getBoolean("hotspot") ? "On" : ">", () -> { subPage("hotspot"); send("refresh"); });
                 row(105, "Phone Name", ">", () -> { subPage("name"); newName = state.getString("name"); });
             }
         }
@@ -750,6 +755,53 @@ public class PhoneScreen extends Screen {
             });
         }
         if (nets.isEmpty()) text("No networks in range", 8, 86);
+    }
+
+    private void toggle(int y, boolean on, String kind) {
+        round(96, y + 4, 26, 14, 7, on ? GREEN : GREY);
+        round(on ? 109 : 97, y + 5, 12, 12, 6, 0xFFFFFFFF);
+        hit(90, y, 36, 20, () -> {
+            CompoundTag t = new CompoundTag();
+            t.putBoolean("on", !on);
+            send(kind, t);
+        });
+    }
+
+    private void bluetoothSettings() {
+        back(() -> subPage(""));
+        text("Bluetooth", 42, 19);
+        boolean on = !state.getBoolean("btOff");
+        row(36, "Bluetooth", "", () -> {});
+        toggle(36, on, "bt");
+        if (!on) return;
+        text("Paired laptops", 8, 62, GREY, 0.7f);
+        ListTag laptops = list("laptops");
+        for (int i = 0; i < Math.min(6, laptops.size()); i++) {
+            CompoundTag c = laptops.getCompound(i);
+            UUID id = c.getUUID("id");
+            row(72 + i * 21, font.plainSubstrByWidth(c.getString("name"), 80), "Forget", () -> {
+                CompoundTag t = new CompoundTag();
+                t.putUUID("laptop", id);
+                send("unpair", t);
+            });
+        }
+        if (laptops.isEmpty()) {
+            text("None yet. Open a laptop,", 8, 76);
+            text("then Settings > Bluetooth.", 8, 86);
+        }
+    }
+
+    private void hotspotSettings() {
+        back(() -> subPage(""));
+        text("Hotspot", 42, 19);
+        boolean on = state.getBoolean("hotspot");
+        row(36, "Allow Others", "", () -> {});
+        toggle(36, on, "hotspot");
+        row(58, "Password", state.getBoolean("hotLocked") ? "Change >" : "None >", () -> { subPage("hotpass"); entry = ""; });
+        if (!state.getBoolean("data")) {
+            text("Needs the diamond plan", 8, 84, RED, 0.7f);
+            text("so there is internet to share.", 8, 94, RED, 0.7f);
+        } else if (on) text("Sharing within 10 blocks", 8, 84, GREY, 0.7f);
     }
 
     private void entryPage(String heading, String action, String returnTo, Runnable done) {
@@ -788,7 +840,7 @@ public class PhoneScreen extends Screen {
         round(W - 3, 44 + first * 120 / max, 2, 65, 1, GREY); // scroll bar
     }
 
-    private boolean typingPass() { return page.equals("wifipass") || page.equals("setpass"); }
+    private boolean typingPass() { return page.equals("wifipass") || page.equals("setpass") || page.equals("hotpass"); }
 
     @Override
     public boolean mouseScrolled(double mx, double my, double sx, double sy) {

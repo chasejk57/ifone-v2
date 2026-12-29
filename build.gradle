@@ -2,7 +2,7 @@ plugins {
     id 'java-library'
     id 'net.neoforged.moddev' version '2.0.141'
 }
-version = '1.8.0'
+version = '1.9.0'
 group = 'com.blockphone'
 base { archivesName = 'blockphone' }
 java.toolchain.languageVersion = JavaLanguageVersion.of(21)

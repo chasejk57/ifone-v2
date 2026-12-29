@@ -155,6 +155,7 @@ public final class ClientPhone {
             }
             case "openChat" -> {
                 if (mc.screen instanceof PhoneScreen screen) screen.showChat(data.getString("chat"));
+                if (mc.screen instanceof LaptopScreen laptop) laptop.showChat(data.getString("chat"));
             }
             case "image" -> {
                 ResourceLocation t = texture(data.getByteArray("png"));

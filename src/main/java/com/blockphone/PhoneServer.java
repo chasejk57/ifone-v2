@@ -56,6 +56,11 @@ public final class PhoneServer {
             u.putString("name", name);
             d.setDirty();
         }
+        if (!u.getBoolean("setup")) {
+            u.putBoolean("setup", true);
+            u.putString("apps", u.getString("apps") + "chess,checkers,connect4,tictactoe,snake,2048,");
+            d.setDirty();
+        }
         SEATS.put(p.getUUID(), new Seat(id, pos.immutable(), dim));
         ACTIVE.put(p.getUUID(), id);
         UNLOCKED.remove(p.getUUID());
@@ -70,6 +75,126 @@ public final class PhoneServer {
                 && seat.dim().equals(p.level().dimension().location().toString())
                 && p.blockPosition().closerThan(seat.pos(), 8)
                 && p.level().getBlockState(seat.pos()).is(BlockPhone.LAPTOP.get());
+    }
+
+    // ---- bluetooth and hotspot
+
+    /** Actions that use the paired phone's account when done from a laptop. */
+    private static final Set<String> ACCOUNT = Set.of("message", "newChat", "post", "like", "snap", "viewSnap",
+            "story", "viewStory", "chat", "openChat");
+
+    /** Whether someone carrying this phone is within range of the player. */
+    private static boolean near(ServerPlayer p, UUID phone, double range) {
+        ServerPlayer h = holder(p.server, phone);
+        return h != null && h.level() == p.level() && h.distanceTo(p) <= range;
+    }
+
+    /** The phone this laptop is connected to right now, or null. */
+    private static UUID linked(ServerPlayer p, PhoneData d, UUID laptop) {
+        CompoundTag u = d.user(laptop);
+        String link = u.getString("link");
+        if (link.isEmpty() || u.getBoolean("btOff") || d.user(UUID.fromString(link)).getBoolean("btOff")) return null;
+        UUID phone = UUID.fromString(link);
+        return near(p, phone, 16) ? phone : null;
+    }
+
+    /** Whose messages and social apps a device shows. */
+    private static UUID account(ServerPlayer p, PhoneData d, UUID device) {
+        if (!seated(p, device)) return device;
+        UUID phone = linked(p, d, device);
+        return phone == null ? device : phone;
+    }
+
+    /** Copies new photos from the paired phone. A photo deleted on the laptop does not come back. */
+    private static void syncPhotos(PhoneData d, UUID laptop, UUID phone) {
+        CompoundTag u = d.user(laptop);
+        ListTag from = PhoneData.list(d.user(phone), "photos"), to = PhoneData.list(u, "photos");
+        String before = u.getString("synced");
+        StringBuilder now = new StringBuilder();
+        boolean added = false;
+        for (int i = from.size() - 1; i >= 0; i--) { // oldest first, so the newest ends up on top
+            String id = from.getCompound(i).getString("image");
+            now.append(id).append(',');
+            if (before.contains(id) || owns(u, "photos", id)) continue;
+            to.add(0, from.getCompound(i).copy());
+            added = true;
+        }
+        while (to.size() > 24) to.remove(to.size() - 1);
+        if (added || !before.equals(now.toString())) {
+            u.putString("synced", now.toString());
+            d.setDirty();
+        }
+    }
+
+    private static void bluetoothState(ServerPlayer p, PhoneData d, UUID me, CompoundTag s) {
+        CompoundTag u = d.user(me);
+        s.putBoolean("btOff", u.getBoolean("btOff"));
+        s.putBoolean("hotspot", u.getBoolean("hotspot"));
+        s.putBoolean("hotLocked", !u.getString("hotspotPass").isEmpty());
+        String link = u.getString("link");
+        s.putString("linkName", link.isEmpty() ? "" : phoneName(d, UUID.fromString(link)));
+        s.putBoolean("linked", seated(p, me) && linked(p, d, me) != null);
+        ListTag mine = new ListTag();
+        for (ItemStack stack : phones(p)) {
+            UUID id = stack.get(BlockPhone.PHONE_ID.get());
+            if (id == null) continue;
+            CompoundTag t = new CompoundTag();
+            t.putUUID("id", id);
+            t.putString("name", phoneName(d, id));
+            t.putBoolean("hasPass", d.user(id).contains("pass"));
+            mine.add(t);
+        }
+        s.put("devices", mine);
+        ListTag laptops = new ListTag();
+        for (String key : d.users.getAllKeys()) {
+            if (!d.users.getCompound(key).getString("link").equals(me.toString())) continue;
+            CompoundTag t = new CompoundTag();
+            t.putUUID("id", UUID.fromString(key));
+            t.putString("name", d.users.getCompound(key).getString("name"));
+            laptops.add(t);
+        }
+        s.put("laptops", laptops);
+    }
+
+    private static void pair(ServerPlayer p, CompoundTag laptop, UUID phone, String code) {
+        if (phones(p).stream().noneMatch(s -> phone.equals(s.get(BlockPhone.PHONE_ID.get())))) return;
+        PhoneData d = PhoneData.get(p.server);
+        CompoundTag u = d.user(phone);
+        if (u.contains("pass")) {
+            long now = System.currentTimeMillis();
+            if (now < WAIT.getOrDefault(phone, 0L)) { alert(p, "Bluetooth", "Wait 30 seconds"); return; }
+            if (!hash(phone, code).equals(u.getString("pass"))) {
+                if (FAILS.merge(phone, 1, Integer::sum) >= 5) {
+                    WAIT.put(phone, now + 30_000);
+                    FAILS.remove(phone);
+                }
+                alert(p, "Bluetooth", "Wrong phone passcode");
+                return;
+            }
+        }
+        laptop.putString("link", phone.toString());
+        laptop.remove("synced");
+        laptop.remove("btOff");
+        u.remove("btOff");
+        alert(p, "Bluetooth", "Paired with " + phoneName(d, phone));
+    }
+
+    /** Phones sharing their internet within reach, other than this device itself. */
+    private static List<UUID> hotspots(ServerPlayer p, PhoneData d, CompoundTag u) {
+        List<UUID> out = new ArrayList<>();
+        for (String key : d.users.getAllKeys()) {
+            CompoundTag o = d.users.getCompound(key);
+            if (o == u || !o.getBoolean("hotspot") || !mobile(p.server, o)) continue;
+            UUID id = UUID.fromString(key);
+            if (near(p, id, 10)) out.add(id);
+        }
+        return out;
+    }
+
+    private static boolean joinedHotspot(PhoneData d, CompoundTag u, UUID phone) {
+        String pass = d.user(phone).getString("hotspotPass");
+        return pass.isEmpty() || u.getString("link").equals(phone.toString()) // a paired laptop needs no password
+                || u.getCompound("joined").getString("hot|" + phone).equals(pass);
     }
 
     /** Every phone and open laptop that can be invited to a game right now. */
@@ -142,6 +267,7 @@ public final class PhoneServer {
             CompoundTag r = d.routers.getCompound(i);
             if (inRange(p, r) && joined(u, r)) return true;
         }
+        for (UUID hot : hotspots(p, d, u)) if (joinedHotspot(d, u, hot)) return true;
         return false;
     }
 
@@ -155,6 +281,14 @@ public final class PhoneServer {
             t.putString("name", r.getString("name").isEmpty() ? "Wi-Fi" : r.getString("name"));
             t.putBoolean("locked", !r.getString("pass").isEmpty());
             t.putBoolean("joined", joined(u, r));
+            out.add(t);
+        }
+        for (UUID hot : hotspots(p, d, u)) {
+            CompoundTag t = new CompoundTag();
+            t.putString("key", "hot|" + hot);
+            t.putString("name", phoneName(d, hot) + "'s Hotspot");
+            t.putBoolean("locked", !d.user(hot).getString("hotspotPass").isEmpty());
+            t.putBoolean("joined", joinedHotspot(d, u, hot));
             out.add(t);
         }
         return out;
@@ -403,10 +537,12 @@ public final class PhoneServer {
         CompoundTag u = d.user(me);
         CompoundTag s = new CompoundTag();
         boolean locked = locked(p, d);
+        UUID acct = account(p, d, me);
+        CompoundTag a = d.user(acct);
         s.putString("name", phoneName(d, me));
         s.putString("id", me.toString());
         s.putBoolean("laptop", seated(p, me));
-        s.putString("number", u.getString("number"));
+        s.putString("number", a.getString("number"));
         s.putBoolean("wifi", wifi(p, me));
         s.putBoolean("data", mobile(p.server, u));
         s.putBoolean("wifiOff", u.getBoolean("wifiOff"));
@@ -427,12 +563,14 @@ public final class PhoneServer {
         s.putInt("wallpaper", u.getInt("wallpaper"));
         if (!locked) {
             s.putString("apps", u.getString("apps"));
+            if (!acct.equals(me)) syncPhotos(d, me, acct);
             s.put("photos", PhoneData.list(u, "photos").copy());
-            s.put("snaps", PhoneData.list(u, "snaps").copy());
+            s.put("snaps", PhoneData.list(a, "snaps").copy());
+            bluetoothState(p, d, me, s);
             ListTag feed = d.posts.copy();
             for (int i = 0; i < feed.size(); i++) {
                 CompoundTag post = feed.getCompound(i);
-                post.putBoolean("liked", post.getCompound("likes").contains(me.toString()));
+                post.putBoolean("liked", post.getCompound("likes").contains(acct.toString()));
                 post.putInt("likeCount", post.getCompound("likes").size());
                 post.remove("likes");
             }
@@ -452,15 +590,15 @@ public final class PhoneServer {
             }
             s.put("online", online);
             s.put("gamers", gamers(p.server, d, me));
-            s.put("friends", friends(p.server, d, me));
-            extras(d, me, s);
+            s.put("friends", friends(p.server, d, acct));
+            extras(d, me, acct, s);
             d.expireStories();
             ListTag stories = d.stories.copy();
             for (int i = 0; i < stories.size(); i++) {
                 CompoundTag story = stories.getCompound(i);
-                story.putBoolean("mine", story.getUUID("author").equals(me));
+                story.putBoolean("mine", story.getUUID("author").equals(acct));
                 story.putInt("views", story.getCompound("viewers").size());
-                story.putBoolean("seen", story.getCompound("viewers").contains(me.toString()));
+                story.putBoolean("seen", story.getCompound("viewers").contains(acct.toString()));
                 story.remove("viewers");
             }
             s.put("stories", stories);
@@ -480,6 +618,22 @@ public final class PhoneServer {
         while (notes.size() > 12) notes.remove(notes.size() - 1);
         d.setDirty();
         ServerPlayer p = holder(server, phone);
+        // message alerts are titled with the sender's name, so skip only the phone-only kinds
+        if (!List.of("Games", "Phone", "FaceCall", "Plan expired").contains(title)) {
+            boolean shown = false;
+            for (var entry : SEATS.entrySet()) {
+                ServerPlayer q = server.getPlayerList().getPlayer(entry.getKey());
+                UUID laptop = entry.getValue().device();
+                if (q == null || !laptop.equals(ACTIVE.get(q.getUUID())) || !seated(q, laptop)
+                        || !phone.equals(linked(q, d, laptop)) || !wifi(q, laptop)) continue;
+                CompoundTag copy = n.copy();
+                copy.putString("phone", laptop.toString());
+                if (d.user(laptop).contains("pass") && !UNLOCKED.contains(q.getUUID())) copy.putString("body", "Unlock to view");
+                Net.send(q, "notify", copy);
+                shown |= q == p;
+            }
+            if (shown) return;
+        }
         if (p == null || (!title.equals("Plan expired") && !wifi(p, phone))) {
             notes.getCompound(0).putBoolean("unsent", true); // shown once the phone is online
             return;
@@ -519,18 +673,19 @@ public final class PhoneServer {
             case "answer" -> { answer(p); return; }
             case "frame" -> { frame(p, in.getByteArray("png")); return; }
         }
-        UUID me = ACTIVE.get(p.getUUID());
-        if (!carries(p, me)) return;
+        UUID device = ACTIVE.get(p.getUUID());
+        if (!carries(p, device)) return;
         MinecraftServer server = p.server;
         PhoneData d = PhoneData.get(server);
+        UUID me = ACCOUNT.contains(kind) ? account(p, d, device) : device;
         CompoundTag u = d.user(me);
         String name = phoneName(d, me);
-        if (NEEDS_WIFI.contains(kind) && !wifi(p, me)
+        if (NEEDS_WIFI.contains(kind) && !wifi(p, device)
                 && !(kind.equals("install") && List.of("telus", "bell", "rogers").contains(in.getString("app")))) {
             alert(p, "No Wi-Fi", "Get near a working router");
             return;
         }
-        if (kind.equals("unlock")) { unlock(p, me, u, in.getString("code")); return; }
+        if (kind.equals("unlock")) { unlock(p, device, u, in.getString("code")); return; }
         if (locked(p, d)) {
             // the lock screen still shows the wallpaper
             if (kind.equals("getImage") && in.getString("image").equals(u.getString("wallpaperImage")))
@@ -556,6 +711,11 @@ public final class PhoneServer {
                 String app = in.getString("app");
                 if (List.of("snake", "2048", "tictactoe", "blink", "gram", "chess", "checkers", "connect4", "telus", "bell", "rogers", "shop").contains(app) && !u.getString("apps").contains(app))
                     u.putString("apps", u.getString("apps") + app + ",");
+                // a paired phone also gets the social app, so friends can reach the shared account
+                UUID owner = account(p, d, me);
+                CompoundTag shared = d.user(owner);
+                if (!owner.equals(me) && (app.equals("blink") || app.equals("gram")) && !shared.getString("apps").contains(app))
+                    shared.putString("apps", shared.getString("apps") + app + ",");
             }
             case "uninstall" -> u.putString("apps", u.getString("apps").replace(in.getString("app") + ",", ""));
             case "wifi" -> payWifi(p, d, in.getBoolean("year"));
@@ -563,12 +723,40 @@ public final class PhoneServer {
             case "buy" -> { if (u.getString("apps").contains("shop")) buy(p, in.getInt("deal")); }
             case "wifiOn" -> u.putBoolean("wifiOff", !in.getBoolean("on"));
             case "join" -> {
+                if (in.getString("key").startsWith("hot|")) {
+                    for (UUID hot : hotspots(p, d, u)) {
+                        if (!in.getString("key").equals("hot|" + hot)) continue;
+                        String pass = d.user(hot).getString("hotspotPass");
+                        if (!pass.equals(in.getString("pass"))) { alert(p, "Hotspot", "Wrong password"); return; }
+                        CompoundTag known = u.getCompound("joined");
+                        known.putString("hot|" + hot, pass);
+                        u.put("joined", known);
+                    }
+                    d.setDirty();
+                    sendState(p, false);
+                    return;
+                }
                 CompoundTag r = routerByKey(d, in.getString("key"));
                 if (r == null || !inRange(p, r)) return;
                 if (!r.getString("pass").equals(in.getString("pass"))) { alert(p, "Wi-Fi", "Wrong password"); return; }
                 remember(u, r, r.getString("pass"));
             }
             case "forget" -> u.getCompound("joined").remove(in.getString("key"));
+            case "bt" -> u.putBoolean("btOff", !in.getBoolean("on"));
+            case "pair" -> { if (seated(p, me)) pair(p, u, in.getUUID("phone"), in.getString("code")); }
+            case "unpair" -> {
+                // from the laptop itself, or from the phone it is paired with
+                CompoundTag laptop = in.hasUUID("laptop") ? d.user(in.getUUID("laptop")) : u;
+                if (laptop == u || laptop.getString("link").equals(me.toString())) {
+                    laptop.remove("link");
+                    laptop.remove("synced");
+                }
+            }
+            case "hotspot" -> u.putBoolean("hotspot", in.getBoolean("on"));
+            case "hotspotPass" -> {
+                String pass = in.getString("text");
+                if (pass.length() <= 16) u.putString("hotspotPass", pass);
+            }
             case "wifiPass" -> {
                 BlockPos pos = nearRouter(p);
                 CompoundTag r = pos == null ? null : router(d, p, pos);
@@ -616,7 +804,7 @@ public final class PhoneServer {
             case "deletePhoto" -> removeByImage(PhoneData.list(u, "photos"), in.getString("image"));
             case "getImage" -> { sendImage(p, d, u, in.getString("image")); return; }
             case "post" -> {
-                if (!owns(u, "photos", in.getString("image"))) return;
+                if (!owns(d.user(device), "photos", in.getString("image"))) return;
                 CompoundTag post = new CompoundTag();
                 post.putString("id", UUID.randomUUID().toString());
                 post.putUUID("author", me);
@@ -649,7 +837,7 @@ public final class PhoneServer {
                 }
             }
             case "snap" -> {
-                if (!owns(u, "photos", in.getString("image"))) return;
+                if (!owns(d.user(device), "photos", in.getString("image"))) return;
                 UUID to = in.getUUID("to");
                 if (to.equals(me) || !d.user(to).getString("apps").contains("blink")) return;
                 CompoundTag snap = new CompoundTag();
@@ -680,7 +868,7 @@ public final class PhoneServer {
                 }
             }
             case "story" -> {
-                if (!owns(u, "photos", in.getString("image"))) return;
+                if (!owns(d.user(device), "photos", in.getString("image"))) return;
                 CompoundTag story = new CompoundTag();
                 story.putString("id", UUID.randomUUID().toString());
                 story.putUUID("author", me);
@@ -768,11 +956,11 @@ public final class PhoneServer {
         sendState(p, false);
     }
 
-    private static void extras(PhoneData d, UUID me, CompoundTag s) {
+    private static void extras(PhoneData d, UUID me, UUID acct, CompoundTag s) {
         ListTag people = new ListTag();
         for (String key : d.users.getAllKeys()) {
             CompoundTag o = d.users.getCompound(key);
-            if (key.equals(me.toString()) || o.getString("name").isEmpty()) continue;
+            if (key.equals(acct.toString()) || o.getString("name").isEmpty()) continue;
             CompoundTag t = new CompoundTag();
             t.putUUID("id", UUID.fromString(key));
             t.putString("name", o.getString("name"));
@@ -784,11 +972,11 @@ public final class PhoneServer {
         for (int i = 0; i < d.chats.size(); i++) {
             CompoundTag chat = d.chats.getCompound(i);
             CompoundTag members = chat.getCompound("members");
-            if (!members.contains(me.toString())) continue;
+            if (!members.contains(acct.toString())) continue;
             CompoundTag t = new CompoundTag();
             List<String> names = new ArrayList<>();
             for (String key : members.getAllKeys()) {
-                if (key.equals(me.toString())) continue;
+                if (key.equals(acct.toString())) continue;
                 names.add(d.users.getCompound(key).getString("name"));
                 if (members.size() == 2) t.putString("number", d.users.getCompound(key).getString("number"));
             }
@@ -797,7 +985,7 @@ public final class PhoneServer {
             t.putBoolean("group", members.size() > 2);
             ListTag msgs = PhoneData.list(chat, "msgs").copy();
             for (int k = 0; k < msgs.size(); k++)
-                msgs.getCompound(k).putBoolean("mine", msgs.getCompound(k).getUUID("fromId").equals(me));
+                msgs.getCompound(k).putBoolean("mine", msgs.getCompound(k).getUUID("fromId").equals(acct));
             t.put("msgs", msgs);
             chats.add(t);
         }
