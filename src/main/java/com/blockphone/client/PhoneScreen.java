@@ -1,0 +1,997 @@
+package com.blockphone.client;
+
+import com.mojang.blaze3d.systems.RenderSystem;
+import net.minecraft.client.gui.GuiGraphics;
+import net.minecraft.client.gui.screens.Screen;
+import net.minecraft.nbt.CompoundTag;
+import net.minecraft.nbt.ListTag;
+import net.minecraft.nbt.Tag;
+import net.minecraft.network.chat.Component;
+import net.minecraft.resources.ResourceLocation;
+import net.minecraft.util.StringUtil;
+import org.lwjgl.glfw.GLFW;
+
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
+import java.util.UUID;
+import java.util.function.Consumer;
+
+import static com.blockphone.client.ClientPhone.*;
+
+public class PhoneScreen extends Screen {
+    private static final int W = 132, H = 264;
+    private static final int BLUE = 0xFF0A84FF, GREEN = 0xFF34C759, RED = 0xFFFF3B30, GREY = 0xFF8E8E93;
+    private static final int[][] WALLPAPERS = {
+            {0xFF1D2B64, 0xFFF8CDDA}, {0xFF0F2027, 0xFF2C5364}, {0xFFFF512F, 0xFFF09819},
+            {0xFF134E5E, 0xFF71B280}, {0xFF41295A, 0xFF2F0743}, {0xFF000000, 0xFF434343}};
+    private static final String[][] GAMES = {{"snake", "Snake"}, {"2048", "2048"}, {"tictactoe", "XO"}};
+    private static final int[] FILTERS = {0, 0x40FF8800, 0x400066FF, 0x40FF44AA, 0x80000018};
+    private static final String[] FILTER_NAMES = {"None", "Warm", "Cool", "Pink", "Night"};
+
+    private record Hit(int x, int y, int w, int h, Runnable run) { }
+
+    private final List<Hit> hits = new ArrayList<>();
+    private String app = "home", page = "", tab = "camera", draft = "";
+    private String code = "", firstCode = "", caption = "", picked = "", viewing = "", openPhoto = "";
+    private int index, viewTicks, shownFilter, filter, seconds = 5, newLength;
+    private boolean rang, selfie, toStory, dropdown, keypadUp, pendingUnlock, interactive = true;
+    private UUID chatWith;
+    private final Set<UUID> sendTo = new HashSet<>();
+    private Games.Game game;
+    private Consumer<String> picker;
+    private GuiGraphics g;
+
+    // placement of the phone in the window
+    private float scale = 1, left, top;
+    private int mouseX, mouseY;
+
+    // animation clocks
+    private long openedAt = now(), appAt, closeAt, pageAt, keypadAt, shakeAt, unlockAt, flashAt, switchAt, dropAt;
+    private float iconX = W / 2f, iconY = H / 2f, closeFrom = 1;
+    private double dragStart = -1;
+    private float drag;
+    private CompoundTag seenState;
+    private boolean wasLocked = state.getBoolean("locked");
+
+    public PhoneScreen() { super(Component.literal("BlockPhone")); }
+
+    @Override public boolean isPauseScreen() { return false; }
+
+    // ---------------------------------------------------------------- helpers
+
+    private static long now() { return System.currentTimeMillis(); }
+
+    private static float ease(long since, int ms) {
+        float t = Math.min(1f, Math.max(0f, (now() - since) / (float) ms));
+        return 1 - (1 - t) * (1 - t) * (1 - t);
+    }
+
+    private static float lerp(float a, float b, float t) { return a + (b - a) * t; }
+
+    private boolean dark() { return state.getBoolean("dark"); }
+    private int bg() { return dark() ? 0xFF000000 : 0xFFF2F2F7; }
+    private int card() { return dark() ? 0xFF1C1C1E : 0xFFFFFFFF; }
+    private int ink() { return dark() ? 0xFFFFFFFF : 0xFF000000; }
+
+    private static ListTag list(String name) { return state.getList(name, Tag.TAG_COMPOUND); }
+
+    private static CompoundTag tag(String key, String value) {
+        CompoundTag t = new CompoundTag();
+        t.putString(key, value);
+        return t;
+    }
+
+    private static CompoundTag friendTag(UUID id) {
+        CompoundTag t = new CompoundTag();
+        t.putUUID("to", id);
+        return t;
+    }
+
+    private void round(int x, int y, int w, int h, int r, int color) {
+        r = Math.min(r, Math.min(w, h) / 2);
+        g.fill(x, y + r, x + w, y + h - r, color);
+        for (int i = 0; i < r; i++) {
+            double d = r - i - 0.5;
+            int in = r - (int) Math.round(Math.sqrt(r * r - d * d));
+            g.fill(x + in, y + i, x + w - in, y + i + 1, color);
+            g.fill(x + in, y + h - i - 1, x + w - in, y + h - i, color);
+        }
+    }
+
+    private void text(String s, float x, float y, int color, float size) {
+        g.pose().pushPose();
+        g.pose().translate(x, y, 0);
+        g.pose().scale(size, size, 1);
+        g.drawString(font, font.plainSubstrByWidth(s, (int) ((W - x - 3) / size)), 0, 0, color, false);
+        g.pose().popPose();
+    }
+
+    private void text(String s, int x, int y) { text(s, x, y, ink(), 0.8f); }
+
+    private void center(String s, float cx, float y, int color, float size) {
+        text(s, cx - font.width(s) * size / 2f, y, color, size);
+    }
+
+    private void hit(int x, int y, int w, int h, Runnable run) {
+        if (interactive) hits.add(new Hit(x, y, w, h, run));
+    }
+
+    private boolean hover(int x, int y, int w, int h) {
+        return interactive && mouseX >= x && mouseX < x + w && mouseY >= y && mouseY < y + h;
+    }
+
+    private void button(int x, int y, int w, int h, String label, int color, Runnable run) {
+        round(x, y, w, h, h / 2, color);
+        if (hover(x, y, w, h)) round(x, y, w, h, h / 2, 0x30FFFFFF);
+        center(label, x + w / 2f, y + (h - 6) / 2f, 0xFFFFFFFF, 0.75f);
+        hit(x, y, w, h, run);
+    }
+
+    private void row(int y, String label, String value, Runnable run) {
+        round(5, y, W - 10, 18, 6, card());
+        if (run != null && hover(5, y, W - 10, 18)) round(5, y, W - 10, 18, 6, 0x22888888);
+        text(label, 11, y + 6, ink(), 0.75f);
+        if (!value.isEmpty()) text(value, W - 11 - font.width(value) * 0.75f, y + 6, GREY, 0.75f);
+        if (run != null) hit(5, y, W - 10, 18, run);
+    }
+
+    private void title(String s) { text(s, 7, 20, ink(), 1.3f); }
+
+    private void back(Runnable run) {
+        text("< Back", 6, 19, BLUE, 0.75f);
+        hit(2, 16, 34, 13, run);
+    }
+
+    private void icon(String name, int x, int y, int size) {
+        RenderSystem.enableBlend();
+        RenderSystem.defaultBlendFunc();
+        g.blit(ResourceLocation.fromNamespaceAndPath("blockphone", "textures/gui/" + name + ".png"),
+                x, y, size, size, 0, 0, 64, 64, 64, 64);
+        RenderSystem.disableBlend();
+    }
+
+    private void subPage(String name) {
+        page = name;
+        pageAt = now();
+        dropdown = false;
+        code = "";
+        firstCode = "";
+        newLength = 0;
+        index = 0;
+    }
+
+    private void closeSnap() {
+        if (!viewing.isEmpty()) forget(viewing);
+        viewing = "";
+        caption = "";
+        viewTicks = 0;
+    }
+
+    private void reset() {
+        closeSnap();
+        subPage("");
+        tab = "camera";
+        draft = "";
+        caption = "";
+        picked = "";
+        openPhoto = "";
+        chatWith = null;
+        picker = null;
+        game = null;
+        sendTo.clear();
+        toStory = false;
+    }
+
+    private void launch(String id, float x, float y) {
+        reset();
+        iconX = x;
+        iconY = y;
+        boolean isGame = id.equals("snake") || id.equals("2048") || id.equals("tictactoe");
+        app = isGame ? "game" : id;
+        if (isGame) game = Games.create(id);
+        appAt = now();
+        send("refresh");
+    }
+
+    private void goHome(float from) {
+        if (app.equals("home") || closeAt != 0) return;
+        closeFrom = from;
+        closeAt = now();
+        viewfinder(false, false);
+    }
+
+    @Override
+    public void removed() {
+        closeSnap();
+        viewfinder(false, false);
+    }
+
+    private boolean cameraShowing() {
+        if (state.getBoolean("locked") || closeAt != 0 || picker != null) return false;
+        if (app.equals("camera")) return true;
+        return app.equals("blink") && tab.equals("camera") && picked.isEmpty() && viewing.isEmpty() && chatWith == null;
+    }
+
+    // ---------------------------------------------------------------- frame
+
+    @Override
+    public void render(GuiGraphics graphics, int mx, int my, float partial) {
+        g = graphics;
+        boolean camera = cameraShowing();
+        viewfinder(camera, selfie);
+        // hide the world while a camera is open, so only the phone shows the picture
+        if (camera) g.fillGradient(0, 0, width, height, 0xFF101014, 0xFF000000);
+        else renderTransparentBackground(g);
+
+        if (seenState != state) {
+            seenState = state;
+            boolean locked = state.getBoolean("locked");
+            if (wasLocked && !locked) unlockAt = now();
+            else if (locked && pendingUnlock) shakeAt = now();
+            pendingUnlock = false;
+            wasLocked = locked;
+        }
+
+        // an incoming call brings up the call screen
+        if (!callState.equals("ringing")) rang = false;
+        else if (!rang && !state.getBoolean("locked")) {
+            rang = true;
+            launch("phone", 20, H - 28);
+        }
+
+        hits.clear();
+        scale = Math.min(1.3f, (height - 10f) / (H + 8));
+        left = (width - W * scale) / 2f;
+        top = (height - H * scale) / 2f + (1 - ease(openedAt, 280)) * height;
+        mouseX = (int) ((mx - left) / scale);
+        mouseY = (int) ((my - top) / scale);
+
+        g.pose().pushPose();
+        g.pose().translate(left, top, 0);
+        g.pose().scale(scale, scale, 1);
+        round(-5, -5, W + 10, H + 10, 22, 0xFF3A3A3C);
+        round(-3, -3, W + 6, H + 6, 20, 0xFF000000);
+
+        if (state.getBoolean("locked")) {
+            interactive = true;
+            lockScreen(0);
+        } else {
+            boolean atHome = app.equals("home");
+            float p = 1;
+            if (!atHome) {
+                if (closeAt != 0) {
+                    p = closeFrom * (1 - ease(closeAt, 220));
+                    if (now() - closeAt >= 220) {
+                        closeAt = 0;
+                        app = "home";
+                        atHome = true;
+                        reset();
+                    }
+                } else {
+                    p = ease(appAt, 260) * (1 - drag / H * 0.8f);
+                }
+            }
+            if (atHome || p < 0.999f) {
+                interactive = atHome;
+                home();
+            }
+            if (!atHome) {
+                interactive = closeAt == 0 && p > 0.95f;
+                float zoom = lerp(0.18f, 1, p);
+                g.pose().pushPose();
+                g.pose().translate(lerp(iconX, W / 2f, p), lerp(iconY, H / 2f, p), 0);
+                g.pose().scale(zoom, zoom, 1);
+                g.pose().translate(-W / 2f, -H / 2f, 0);
+                appScreen();
+                g.pose().popPose();
+            }
+            // slide the lock screen away after unlocking
+            if (ease(unlockAt, 300) < 1) {
+                interactive = false;
+                lockScreen(-ease(unlockAt, 300) * H);
+            }
+        }
+
+        interactive = true;
+        g.pose().translate(0, 0, 150);
+        statusBar();
+        banner();
+        boolean lightBar = !dark() && !app.equals("home") && !app.equals("game") && !camera && !state.getBoolean("locked");
+        round(W / 2 - 24, H - 6, 48, 3, 1, lightBar ? 0xFF000000 : 0xFFFFFFFF);
+        if (flashAt != 0 && ease(flashAt, 250) < 1)
+            round(0, 0, W, H, 18, ((int) (255 * (1 - ease(flashAt, 250))) << 24) | 0xFFFFFF);
+        g.pose().popPose();
+    }
+
+    private void statusBar() {
+        boolean onLight = !dark() && !app.equals("home") && !app.equals("game")
+                && !state.getBoolean("locked") && !cameraShowing();
+        int color = onLight ? 0xFF000000 : 0xFFFFFFFF;
+        long time = minecraft.level.getDayTime() + 6000;
+        text(String.format("%02d:%02d", time / 1000 % 24, time % 1000 * 60 / 1000), 8, 6, color, 0.7f);
+        round(W / 2 - 19, 3, 38, 11, 5, 0xFF000000);
+        for (int i = 0; i < 4; i++) g.fill(W - 34 + i * 3, 11 - i * 2, W - 32 + i * 3, 12, color);
+        round(W - 20, 6, 13, 6, 2, color);
+        g.fill(W - 6, 8, W - 5, 10, color);
+    }
+
+    private void banner() {
+        long age = now() - bannerAt;
+        if (age > 3500) return;
+        float shown = age < 3200 ? ease(bannerAt, 250) : 1 - (age - 3200) / 300f;
+        float y = lerp(-34, 17, shown);
+        g.pose().pushPose();
+        g.pose().translate(0, y, 200);
+        round(5, 0, W - 10, 27, 9, 0xF02C2C2E);
+        text(bannerTitle, 11, 5, 0xFFFFFFFF, 0.75f);
+        text(bannerBody, 11, 16, 0xFFD1D1D6, 0.65f);
+        g.pose().popPose();
+    }
+
+    private void wallpaper(int x, int y, int w, int h, int r) {
+        String photo = state.getString("wallpaperImage");
+        if (photo.isEmpty()) {
+            int[] wall = WALLPAPERS[Math.floorMod(state.getInt("wallpaper"), WALLPAPERS.length)];
+            round(x, y, w, h, r, wall[0]);
+            g.fillGradient(x, y + r, x + w, y + h - r, wall[0], wall[1]);
+            round(x, y + h - r * 2, w, r * 2, r, wall[1]);
+        } else {
+            round(x, y, w, h, r, 0xFF000000);
+            image(g, photo, x, y + r / 2, w, h - r);
+        }
+    }
+
+    private void lockScreen(float offset) {
+        g.pose().pushPose();
+        g.pose().translate(0, offset, 100);
+        wallpaper(0, 0, W, H, 18);
+        float up = keypadUp ? ease(keypadAt, 300) : 0;
+        long time = minecraft.level.getDayTime() + 6000;
+        center(String.format("%d:%02d", time / 1000 % 24, time % 1000 * 60 / 1000),
+                W / 2f, lerp(48, 24, up), 0xFFFFFFFF, lerp(3.2f, 1.6f, up));
+        if (!keypadUp) {
+            float bob = (float) Math.sin(now() / 300.0) * 2;
+            center("Swipe up to unlock", W / 2f, H - 24 + bob - drag * 0.6f, 0xFFFFFFFF, 0.75f);
+        } else {
+            g.pose().translate(0, (1 - up) * H, 0);
+            round(0, 0, W, H, 18, 0x80000000);
+            float shake = now() - shakeAt < 400 ? (float) Math.sin((now() - shakeAt) / 25.0) * 6 : 0;
+            center("Enter Passcode", W / 2f, 56, 0xFFFFFFFF, 0.9f);
+            int length = state.getInt("passLen");
+            dots(length, 72, shake);
+            keypad(92, digit -> {
+                if (code.length() >= length) return;
+                code += digit;
+                if (code.length() == length) {
+                    send("unlock", tag("code", code));
+                    pendingUnlock = true;
+                    code = "";
+                }
+            });
+        }
+        g.pose().popPose();
+    }
+
+    private void dots(int length, int y, float shake) {
+        for (int i = 0; i < length; i++) {
+            int x = (int) (W / 2f - length * 6 + i * 12 + 3 + shake);
+            round(x, y, 7, 7, 3, 0xFF8E8E93);
+            if (i >= code.length()) round(x + 1, y + 1, 5, 5, 2, 0xFF1C1C1E);
+            else round(x, y, 7, 7, 3, 0xFFFFFFFF);
+        }
+    }
+
+    private void keypad(int y, Consumer<String> press) {
+        for (int i = 0; i < 10; i++) {
+            String digit = String.valueOf((i + 1) % 10);
+            int x = 17 + (i == 9 ? 1 : i % 3) * 35, cy = y + i / 3 * 33;
+            round(x, cy, 28, 28, 14, hover(x, cy, 28, 28) ? 0xC0AAAAAA : 0x90555558);
+            center(digit, x + 14, cy + 10, 0xFFFFFFFF, 1.2f);
+            hit(x, cy, 28, 28, () -> press.accept(digit));
+        }
+    }
+
+    private void home() {
+        wallpaper(0, 0, W, H, 18);
+        List<String[]> icons = new ArrayList<>(List.of(
+                new String[]{"photos", "Photos"}, new String[]{"store", "Store"},
+                new String[]{"settings", "Settings"}, new String[]{"alerts", "Alerts"}));
+        for (String[] game : GAMES) if (state.getString("apps").contains(game[0])) icons.add(game);
+        for (int i = 0; i < icons.size(); i++)
+            appIcon(icons.get(i)[0], icons.get(i)[1], 7 + i % 4 * 31, 24 + i / 4 * 36);
+        round(4, H - 45, W - 8, 34, 12, 0x60FFFFFF);
+        String[] dock = {"phone", "blink", "gram", "camera"};
+        for (int i = 0; i < 4; i++) appIcon(dock[i], "", 8 + i * 31, H - 40);
+    }
+
+    private void appIcon(String id, String label, int x, int y) {
+        int grow = hover(x, y, 24, 24) ? 1 : 0;
+        icon(id, x - grow, y - grow, 24 + grow * 2);
+        if (!label.isEmpty()) center(label, x + 12, y + 27, 0xFFFFFFFF, 0.6f);
+        hit(x, y, 24, 24, () -> launch(id, x + 12, y + 12));
+    }
+
+    private void appScreen() {
+        boolean black = app.equals("game") || app.equals("camera") || cameraShowing();
+        round(0, 0, W, H, 18, black ? 0xFF000000 : bg());
+        // new pages slide in from the right
+        float slide = (1 - ease(pageAt, 220)) * 40;
+        g.pose().pushPose();
+        g.pose().translate(slide, 0, 0);
+        if (picker != null) photoGrid("Choose a Photo", id -> {
+            Consumer<String> use = picker;
+            picker = null;
+            use.accept(id);
+        }, () -> picker = null);
+        else switch (app) {
+            case "phone" -> phone();
+            case "camera" -> camera();
+            case "photos" -> photos();
+            case "blink" -> blink();
+            case "gram" -> gram();
+            case "store" -> store();
+            case "settings" -> settings();
+            case "alerts" -> alerts();
+            case "game" -> game.render(g, font, 6, 40);
+        }
+        g.pose().popPose();
+    }
+
+    // ---------------------------------------------------------------- phone
+
+    private void phone() {
+        if (!callState.equals("none")) {
+            ResourceLocation frame = remote();
+            if (video && frame != null) draw(g, frame, 4, 40, W - 8, 170);
+            else {
+                round(W / 2 - 26, 52, 52, 52, 26, GREY);
+                center(callName.isEmpty() ? "?" : callName.substring(0, 1).toUpperCase(), W / 2f, 71, 0xFFFFFFFF, 2);
+            }
+            center(callName, W / 2f, 24, ink(), 1.2f);
+            String status = callState.equals("ringing") ? "incoming..." : callState.equals("calling") ? "calling..." : "connected";
+            center(status, W / 2f, 115, GREY, 0.8f);
+            if (callState.equals("ringing")) {
+                button(14, 222, 46, 22, "Answer", GREEN, () -> send("answer"));
+                button(72, 222, 46, 22, "Decline", RED, () -> send("hangup"));
+            } else button(36, 222, 60, 22, "End", RED, () -> send("hangup"));
+            return;
+        }
+        title("Contacts");
+        ListTag online = list("online");
+        if (online.isEmpty()) text("Nobody else is online", 8, 42);
+        for (int i = 0; i < Math.min(9, online.size()); i++) {
+            CompoundTag c = online.getCompound(i);
+            int y = 38 + i * 22;
+            round(4, y, W - 8, 20, 7, card());
+            text(font.plainSubstrByWidth(c.getString("name"), 70), 10, y + 7);
+            button(70, y + 3, 26, 14, "Call", GREEN, () -> call(c.getUUID("id"), false));
+            button(99, y + 3, 26, 14, "Video", BLUE, () -> call(c.getUUID("id"), true));
+        }
+    }
+
+    private void call(UUID to, boolean withVideo) {
+        CompoundTag t = friendTag(to);
+        t.putBoolean("video", withVideo);
+        send("call", t);
+    }
+
+    // ---------------------------------------------------------------- camera and photos
+
+    private void viewfinderView(Consumer<String> shot) {
+        drawPreview(g, 0, 18, W, 200);
+        // shutter
+        round(W / 2 - 16, 222, 32, 32, 16, 0xFFFFFFFF);
+        round(W / 2 - 14, 224, 28, 28, 14, 0xFF000000);
+        int press = hover(W / 2 - 16, 222, 32, 32) ? 1 : 0;
+        round(W / 2 - 12 + press, 226 + press, 24 - press * 2, 24 - press * 2, 12, 0xFFFFFFFF);
+        hit(W / 2 - 16, 222, 32, 32, () -> {
+            flashAt = now();
+            takePhoto(shot);
+        });
+        button(94, 229, 32, 18, "Flip", 0xFF2C2C2E, () -> selfie = !selfie);
+        center(selfie ? "FRONT" : "BACK", W / 2f, 210, 0xFFFFD60A, 0.6f);
+    }
+
+    private void camera() {
+        viewfinderView(null);
+        ListTag photos = list("photos");
+        if (photos.isEmpty()) return;
+        image(g, photos.getCompound(0).getString("image"), 10, 227, 22, 22);
+        hit(10, 227, 22, 22, () -> {
+            String newest = photos.getCompound(0).getString("image");
+            launch("photos", 21, 238);
+            openPhoto = newest;
+        });
+    }
+
+    private void photoGrid(String heading, Consumer<String> choose, Runnable goBack) {
+        if (goBack != null) back(goBack);
+        text(heading, goBack == null ? 7 : 42, goBack == null ? 20 : 19, ink(), goBack == null ? 1.3f : 0.75f);
+        ListTag photos = list("photos");
+        if (photos.isEmpty()) {
+            text("No photos yet. Use the Camera.", 8, 46);
+            return;
+        }
+        for (int i = 0; i < Math.min(12, photos.size()); i++) {
+            String id = photos.getCompound(i).getString("image");
+            int x = 4 + i % 3 * 42, y = 36 + i / 3 * 52;
+            image(g, id, x, y, 40, 50);
+            if (hover(x, y, 40, 50)) g.fill(x, y, x + 40, y + 50, 0x40FFFFFF);
+            hit(x, y, 40, 50, () -> choose.accept(id));
+        }
+    }
+
+    private void photos() {
+        if (openPhoto.isEmpty()) {
+            photoGrid("Photos", id -> { openPhoto = id; pageAt = now(); }, null);
+            return;
+        }
+        String id = openPhoto;
+        back(() -> openPhoto = "");
+        image(g, id, 6, 32, 120, 182);
+        button(6, 220, 120, 17, "Set as Wallpaper", BLUE, () -> {
+            send("wallpaperPhoto", tag("image", id));
+            bannerTitle = "Photos";
+            bannerBody = "Wallpaper changed";
+            bannerAt = now();
+        });
+        button(6, 240, 120, 15, "Delete", RED, () -> {
+            send("deletePhoto", tag("image", id));
+            openPhoto = "";
+        });
+    }
+
+    // ---------------------------------------------------------------- settings
+
+    private void settings() {
+        switch (page) {
+            case "wallpaper" -> wallpaperSettings();
+            case "passcode" -> passcodeSettings();
+            case "display" -> displaySettings();
+            default -> {
+                title("Settings");
+                row(42, "Wallpaper", ">", () -> subPage("wallpaper"));
+                row(63, "Passcode", ">", () -> subPage("passcode"));
+                row(84, "Display & Brightness", ">", () -> subPage("display"));
+            }
+        }
+    }
+
+    private void wallpaperSettings() {
+        if (page.equals("wallpaper") && index == 1) {
+            photoGrid("My Photos", id -> {
+                send("wallpaperPhoto", tag("image", id));
+                index = 0;
+            }, () -> index = 0);
+            return;
+        }
+        back(() -> subPage(""));
+        text("Wallpaper", 42, 19);
+        wallpaper(41, 34, 50, 100, 8);
+        text("Built in", 8, 142, GREY, 0.7f);
+        for (int i = 0; i < WALLPAPERS.length; i++) {
+            int n = i;
+            int x = 6 + i * 20;
+            round(x, 152, 18, 34, 5, WALLPAPERS[i][0]);
+            g.fillGradient(x, 166, x + 18, 180, WALLPAPERS[i][0], WALLPAPERS[i][1]);
+            round(x, 176, 18, 10, 5, WALLPAPERS[i][1]);
+            hit(x, 152, 18, 34, () -> {
+                CompoundTag t = new CompoundTag();
+                t.putInt("index", n);
+                send("wallpaper", t);
+            });
+        }
+        row(196, "My Photos", list("photos").size() + " >", () -> { index = 1; pageAt = now(); });
+    }
+
+    private void passcodeSettings() {
+        back(() -> subPage(""));
+        text("Passcode", 42, 19);
+        int current = state.getBoolean("hasPass") ? state.getInt("passLen") : 0;
+        if (newLength > 0) {
+            center(firstCode.isEmpty() ? "Enter new passcode" : "Enter it again", W / 2f, 40, ink(), 0.85f);
+            float shake = now() - shakeAt < 400 ? (float) Math.sin((now() - shakeAt) / 25.0) * 6 : 0;
+            dots(newLength, 56, shake);
+            keypad(76, this::newDigit);
+            button(36, 222, 60, 16, "Cancel", GREY, () -> { newLength = 0; code = ""; firstCode = ""; });
+            return;
+        }
+        String value = current == 0 ? "No passcode" : current + "-Digit";
+        row(36, "Require", value + (dropdown ? " ^" : " v"), () -> { dropdown = !dropdown; dropAt = now(); });
+        float open = dropdown ? ease(dropAt, 180) : 0;
+        int y = 36;
+        if (dropdown) {
+            int[] lengths = {0, 4, 6};
+            String[] names = {"1. No passcode", "2. 4-digit passcode", "3. 6-digit passcode"};
+            for (int i = 0; i < 3; i++) {
+                int length = lengths[i];
+                row(y + (int) ((i + 1) * 19 * open), names[i], current == length ? "*" : "", () -> {
+                    dropdown = false;
+                    if (length == 0) send("setPass", tag("code", ""));
+                    else startNewCode(length);
+                });
+            }
+            y += (int) (57 * open);
+        }
+        if (current > 0) row(y + 26, "Change Passcode", ">", () -> startNewCode(current));
+    }
+
+    private void startNewCode(int length) {
+        newLength = length;
+        code = "";
+        firstCode = "";
+        pageAt = now();
+    }
+
+    private void newDigit(String digit) {
+        if (code.length() >= newLength) return;
+        code += digit;
+        if (code.length() < newLength) return;
+        if (firstCode.isEmpty()) firstCode = code;
+        else if (firstCode.equals(code)) {
+            send("setPass", tag("code", code));
+            newLength = 0;
+            firstCode = "";
+        } else {
+            shakeAt = now();
+            firstCode = "";
+        }
+        code = "";
+    }
+
+    private void displaySettings() {
+        back(() -> subPage(""));
+        text("Display", 42, 19);
+        row(36, "Dark Mode", "", null);
+        float p = ease(switchAt, 200);
+        float knob = dark() ? p : 1 - p;
+        round(97, 38, 24, 14, 7, dark() ? GREEN : 0xFFD1D1D6);
+        round(98 + Math.round(knob * 10), 39, 12, 12, 6, 0xFFFFFFFF);
+        hit(92, 36, 34, 18, () -> {
+            CompoundTag t = new CompoundTag();
+            t.putBoolean("on", !dark());
+            state.putBoolean("dark", !dark());
+            switchAt = now();
+            send("dark", t);
+        });
+        text(dark() ? "Dark" : "Light", 11, 60, GREY, 0.7f);
+    }
+
+    // ---------------------------------------------------------------- store and alerts
+
+    private void store() {
+        title("App Store");
+        for (int i = 0; i < GAMES.length; i++) {
+            String[] entry = GAMES[i];
+            boolean has = state.getString("apps").contains(entry[0]);
+            int y = 40 + i * 34;
+            round(4, y, W - 8, 30, 9, card());
+            icon(entry[0], 9, y + 4, 22);
+            text(entry[1], 37, y + 12);
+            button(92, y + 8, 32, 14, has ? "OPEN" : "GET", has ? GREY : BLUE, () -> {
+                if (has) launch(entry[0], 20, y + 15);
+                else send("install", tag("app", entry[0]));
+            });
+        }
+    }
+
+    private void alerts() {
+        title("Alerts");
+        button(96, 19, 30, 13, "Clear", GREY, () -> send("clearNotes"));
+        ListTag notes = list("notes");
+        for (int i = 0; i < Math.min(8, notes.size()); i++) {
+            CompoundTag n = notes.getCompound(i);
+            int y = 38 + i * 26;
+            round(4, y, W - 8, 24, 8, card());
+            text(n.getString("title"), 10, y + 4);
+            text(n.getString("body"), 10, y + 14, GREY, 0.65f);
+        }
+    }
+
+    // ---------------------------------------------------------------- Blink
+
+    private void blink() {
+        if (!viewing.isEmpty()) {
+            image(g, viewing, 0, 18, W, 200);
+            g.fill(0, 18, W, 218, FILTERS[Math.floorMod(shownFilter, FILTERS.length)]);
+            if (!caption.isEmpty()) {
+                g.fill(0, 150, W, 164, 0x90000000);
+                center(caption, W / 2f, 154, 0xFFFFFFFF, 0.75f);
+            }
+            center("Gone in " + (viewTicks / 20 + 1) + "s", W / 2f, 226, ink(), 0.8f);
+            button(36, 238, 60, 15, "Close", GREY, this::closeSnap);
+            return;
+        }
+        if (!picked.isEmpty()) {
+            if (tab.equals("send")) sendPage();
+            else editPage();
+            return;
+        }
+        if (chatWith != null) { chatPage(); return; }
+        switch (tab) {
+            case "chat" -> chatList();
+            case "stories" -> stories();
+            default -> viewfinderView(id -> { picked = id; caption = ""; });
+        }
+        if (tab.equals("camera")) button(6, 229, 32, 18, "Chat", 0xFF2C2C2E, () -> switchTab("chat"));
+        if (tab.equals("camera")) button(94, 22, 32, 14, "Stories", 0x80000000, () -> switchTab("stories"));
+        else {
+            String[][] tabs = {{"chat", "Chat"}, {"camera", "Camera"}, {"stories", "Stories"}};
+            for (int i = 0; i < 3; i++) {
+                String id = tabs[i][0];
+                button(4 + i * 42, H - 26, 40, 15, tabs[i][1], tab.equals(id) ? 0xFFD4A900 : GREY, () -> switchTab(id));
+            }
+        }
+    }
+
+    private void switchTab(String id) {
+        tab = id;
+        index = 0;
+        pageAt = now();
+        send("refresh");
+    }
+
+    private void editPage() {
+        image(g, picked, 0, 18, W, 200);
+        g.fill(0, 18, W, 218, FILTERS[filter]);
+        g.fill(0, 150, W, 164, 0x90000000);
+        center(caption.isEmpty() ? "type a caption..." : caption + "_", W / 2f, 154, 0xFFFFFFFF, 0.75f);
+        button(4, 222, 60, 15, FILTER_NAMES[filter], GREY, () -> filter = (filter + 1) % FILTERS.length);
+        button(68, 222, 60, 15, seconds + " sec", GREY, () -> seconds = seconds == 3 ? 5 : seconds == 5 ? 10 : 3);
+        button(4, 240, 60, 15, "Discard", RED, () -> { picked = ""; caption = ""; });
+        button(68, 240, 60, 15, "Send to >", BLUE, () -> switchTab("send"));
+    }
+
+    private void sendPage() {
+        title("Send To");
+        row(36, (toStory ? "[x] " : "[ ] ") + "My Story", "", () -> toStory = !toStory);
+        ListTag friends = list("friends");
+        int pages = Math.max(1, (friends.size() + 5) / 6);
+        index = Math.max(0, Math.min(index, pages - 1));
+        for (int i = index * 6; i < Math.min(friends.size(), index * 6 + 6); i++) {
+            CompoundTag c = friends.getCompound(i);
+            UUID id = c.getUUID("id");
+            row(58 + (i % 6) * 20, (sendTo.contains(id) ? "[x] " : "[ ] ") + c.getString("name"), "",
+                    () -> { if (!sendTo.remove(id)) sendTo.add(id); });
+        }
+        if (pages > 1) button(36, 182, 60, 13, "More", GREY, () -> index = (index + 1) % pages);
+        button(6, 232, 50, 18, "Back", GREY, () -> { sendTo.clear(); toStory = false; tab = "camera"; });
+        button(60, 232, 66, 18, "Send", BLUE, () -> {
+            if (!toStory && sendTo.isEmpty()) return;
+            for (UUID id : sendTo) {
+                CompoundTag t = snapTag();
+                t.putUUID("to", id);
+                send("snap", t);
+            }
+            if (toStory) send("story", snapTag());
+            sendTo.clear();
+            toStory = false;
+            picked = "";
+            caption = "";
+            switchTab("camera");
+        });
+    }
+
+    private CompoundTag snapTag() {
+        CompoundTag t = tag("image", picked);
+        t.putString("caption", caption);
+        t.putInt("filter", filter);
+        t.putInt("seconds", seconds);
+        return t;
+    }
+
+    private void chatList() {
+        title("Chat");
+        ListTag friends = list("friends");
+        if (friends.isEmpty()) text("No friends yet", 8, 42);
+        int pages = Math.max(1, (friends.size() + 5) / 6);
+        index = Math.max(0, Math.min(index, pages - 1));
+        ListTag snaps = list("snaps");
+        for (int i = index * 6; i < Math.min(friends.size(), index * 6 + 6); i++) {
+            CompoundTag c = friends.getCompound(i);
+            UUID id = c.getUUID("id");
+            int y = 36 + (i % 6) * 29;
+            CompoundTag waiting = null;
+            for (int j = 0; j < snaps.size(); j++)
+                if (snaps.getCompound(j).getUUID("fromId").equals(id)) { waiting = snaps.getCompound(j); break; }
+            String status = waiting != null ? "New Snap - tap to view" : c.getInt("unread") > 0 ? "New Chat"
+                    : c.getBoolean("online") ? "Online" : "Offline";
+            int streak = c.getInt("streak");
+            CompoundTag snap = waiting;
+            round(4, y, W - 8, 27, 8, card());
+            round(8, y + 4, 19, 19, 9, 0xFFD4A900);
+            center(c.getString("name").substring(0, 1).toUpperCase(), 17.5f, y + 10, 0xFFFFFFFF, 0.9f);
+            text(c.getString("name") + (streak > 0 ? " [" + streak + " day]" : ""), 31, y + 6);
+            text(status, 31, y + 17, waiting != null ? RED : GREY, 0.65f);
+            hit(4, y, W - 8, 27, () -> {
+                if (snap != null) view(snap);
+                else {
+                    chatWith = id;
+                    pageAt = now();
+                    send("openChat", friendTag(id));
+                }
+            });
+        }
+        if (pages > 1) button(36, 214, 60, 13, "More", GREY, () -> index = (index + 1) % pages);
+    }
+
+    private void chatPage() {
+        CompoundTag friend = null;
+        ListTag friends = list("friends");
+        for (int i = 0; i < friends.size(); i++)
+            if (friends.getCompound(i).getUUID("id").equals(chatWith)) friend = friends.getCompound(i);
+        if (friend == null) { chatWith = null; return; }
+        back(() -> { chatWith = null; draft = ""; });
+        text(friend.getString("name"), 42, 19);
+        ListTag msgs = friend.getList("msgs", Tag.TAG_COMPOUND);
+        for (int i = Math.max(0, msgs.size() - 9), line = 0; i < msgs.size(); i++, line++) {
+            CompoundTag m = msgs.getCompound(i);
+            boolean mine = m.getString("from").equals(minecraft.player.getGameProfile().getName());
+            int w = Math.min(120, (int) (font.width(m.getString("text")) * 0.7f) + 10);
+            int x = mine ? W - 5 - w : 5, y = 34 + line * 20;
+            round(x, y, w, 16, 8, mine ? BLUE : card());
+            text(m.getString("text"), x + 5, y + 5, mine ? 0xFFFFFFFF : ink(), 0.7f);
+        }
+        round(5, 226, W - 10, 18, 9, card());
+        String shown = draft;
+        while (font.width(shown) * 0.75f > W - 30) shown = shown.substring(1);
+        text(shown.isEmpty() ? "Message, then Enter" : shown + "_", 11, 232, shown.isEmpty() ? GREY : ink(), 0.75f);
+    }
+
+    private void stories() {
+        title("Stories");
+        ListTag stories = list("stories");
+        if (stories.isEmpty()) text("No stories yet", 8, 42);
+        int pages = Math.max(1, (stories.size() + 5) / 6);
+        index = Math.max(0, Math.min(index, pages - 1));
+        for (int i = index * 6; i < Math.min(stories.size(), index * 6 + 6); i++) {
+            CompoundTag s = stories.getCompound(i);
+            String name = s.getBoolean("mine") ? "My Story" : s.getString("name");
+            String info = s.getBoolean("mine") ? s.getInt("views") + " views" : s.getBoolean("seen") ? "Seen" : "New";
+            row(36 + (i % 6) * 22, name, info, () -> {
+                view(s.getString("image"), s);
+                send("viewStory", tag("id", s.getString("id")));
+            });
+        }
+        if (pages > 1) button(36, 214, 60, 13, "More", GREY, () -> index = (index + 1) % pages);
+    }
+
+    private void view(String id, CompoundTag info) {
+        viewing = id;
+        caption = info.getString("caption");
+        shownFilter = info.getInt("filter");
+        viewTicks = info.getInt("seconds") * 20;
+    }
+
+    private void view(CompoundTag snap) {
+        String id = snap.getString("image");
+        view(id, snap);
+        forget(id);
+        expect(id);
+        // "viewSnap" sends the picture itself, so image() must not request it again
+        send("viewSnap", tag("image", id));
+    }
+
+    // ---------------------------------------------------------------- Blockgram
+
+    private void gram() {
+        if (!picked.isEmpty()) {
+            back(() -> { picked = ""; caption = ""; });
+            text("New Post", 42, 19);
+            image(g, picked, 20, 34, 92, 140);
+            round(5, 182, W - 10, 18, 9, card());
+            text(caption.isEmpty() ? "Write a caption..." : caption + "_", 11, 188,
+                    caption.isEmpty() ? GREY : ink(), 0.75f);
+            button(26, 208, 80, 18, "Share", 0xFFC13584, () -> {
+                CompoundTag t = tag("image", picked);
+                t.putString("caption", caption);
+                send("post", t);
+                picked = "";
+                caption = "";
+            });
+            return;
+        }
+        title("Blockgram");
+        button(98, 19, 28, 14, "+", 0xFFC13584, () -> picker = id -> picked = id);
+        ListTag posts = list("posts");
+        if (posts.isEmpty()) {
+            text("No posts yet", 8, 44);
+            return;
+        }
+        index = Math.max(0, Math.min(index, posts.size() - 1));
+        CompoundTag post = posts.getCompound(index);
+        round(7, 37, 14, 14, 7, 0xFFC13584);
+        text(post.getString("name"), 25, 41);
+        image(g, post.getString("image"), 6, 54, 120, 148);
+        boolean liked = post.getBoolean("liked");
+        button(6, 207, 44, 15, liked ? "Liked" : "Like", liked ? RED : GREY,
+                () -> send("like", tag("id", post.getString("id"))));
+        text(post.getInt("likeCount") + " likes", 55, 212);
+        text(post.getString("caption"), 8, 227);
+        button(6, 240, 36, 14, "Newer", GREY, () -> { index--; pageAt = now(); });
+        button(90, 240, 36, 14, "Older", GREY, () -> { index++; pageAt = now(); });
+    }
+
+    // ---------------------------------------------------------------- input
+
+    @Override
+    public void tick() {
+        if (game != null) game.tick();
+        if (!viewing.isEmpty() && --viewTicks <= 0) closeSnap();
+    }
+
+    @Override
+    public boolean mouseClicked(double mx, double my, int button) {
+        int x = (int) ((mx - left) / scale), y = (int) ((my - top) / scale);
+        // the bottom edge starts a swipe
+        if (y >= H - 9 && x >= 0 && x < W) {
+            dragStart = my;
+            return true;
+        }
+        if (game != null && closeAt == 0) game.click(x - 6, y - 40);
+        for (int i = hits.size() - 1; i >= 0; i--) {
+            Hit h = hits.get(i);
+            if (x >= h.x() && x < h.x() + h.w() && y >= h.y() && y < h.y() + h.h()) {
+                h.run().run();
+                return true;
+            }
+        }
+        // the lock screen can be swiped from anywhere
+        if (state.getBoolean("locked") && !keypadUp) dragStart = my;
+        return true;
+    }
+
+    @Override
+    public boolean mouseDragged(double mx, double my, int button, double dx, double dy) {
+        if (dragStart >= 0) drag = (float) Math.max(0, (dragStart - my) / scale);
+        return true;
+    }
+
+    @Override
+    public boolean mouseReleased(double mx, double my, int button) {
+        if (dragStart >= 0) {
+            if (drag > 35) swipeUp();
+            dragStart = -1;
+            drag = 0;
+        }
+        return true;
+    }
+
+    private void swipeUp() {
+        if (state.getBoolean("locked")) {
+            if (!keypadUp) {
+                keypadUp = true;
+                keypadAt = now();
+            }
+        } else goHome(1 - drag / H * 0.8f);
+    }
+
+    @Override
+    public boolean keyPressed(int key, int scan, int mods) {
+        if (key == GLFW.GLFW_KEY_ESCAPE) { onClose(); return true; }
+        if (key == GLFW.GLFW_KEY_BACKSPACE) {
+            if (chatWith != null && !draft.isEmpty()) draft = draft.substring(0, draft.length() - 1);
+            else if (!picked.isEmpty() && !caption.isEmpty()) caption = caption.substring(0, caption.length() - 1);
+            else if (!code.isEmpty()) code = code.substring(0, code.length() - 1);
+        }
+        if (chatWith != null && !draft.isBlank()
+                && (key == GLFW.GLFW_KEY_ENTER || key == GLFW.GLFW_KEY_KP_ENTER)) {
+            CompoundTag t = friendTag(chatWith);
+            t.putString("text", draft);
+            send("chat", t);
+            draft = "";
+        }
+        if (game != null) game.key(key);
+        return true;
+    }
+
+    @Override
+    public boolean charTyped(char c, int mods) {
+        if (!StringUtil.isAllowedChatCharacter(c)) return true;
+        if (!picked.isEmpty() && caption.length() < 40) caption += c;
+        if (chatWith != null && draft.length() < 40) draft += c;
+        return true;
+    }
+}

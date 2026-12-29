@@ -1,0 +1,23 @@
+modLoader="javafml"
+loaderVersion="[4,)"
+license="MIT"
+
+[[mods]]
+modId="blockphone"
+version="1.0.0"
+displayName="BlockPhone"
+description="A working in-game smartphone."
+
+[[dependencies.blockphone]]
+modId="neoforge"
+type="required"
+versionRange="[21.1,)"
+ordering="NONE"
+side="BOTH"
+
+[[dependencies.blockphone]]
+modId="voicechat"
+type="optional"
+versionRange="[0,)"
+ordering="AFTER"
+side="BOTH"
