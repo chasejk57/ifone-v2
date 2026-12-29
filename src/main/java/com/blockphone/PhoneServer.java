@@ -11,6 +11,7 @@ import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import net.minecraft.core.BlockPos;
+import net.minecraft.world.entity.item.FallingBlockEntity;
 import net.neoforged.fml.ModList;
 
 import java.nio.ByteBuffer;
@@ -37,7 +38,7 @@ public final class PhoneServer {
     private static int ticks;
     private static final Map<UUID, Boolean> ONLINE = new HashMap<>();
     private static final Set<String> NEEDS_WIFI = Set.of("message", "newChat", "invite", "accept", "move", "call",
-            "post", "like", "snap", "viewSnap", "story", "viewStory", "chat", "install");
+            "post", "like", "snap", "viewSnap", "story", "viewStory", "chat", "install", "buy");
 
     private static CompoundTag router(PhoneData d, ServerPlayer p, BlockPos pos) {
         String dim = p.level().dimension().location().toString();
@@ -48,18 +49,111 @@ public final class PhoneServer {
         return null;
     }
 
-    /** Within 48 blocks of a router that has a paid plan. */
-    private static boolean wifi(ServerPlayer p) {
+    /** The router's block is in range of the player and its plan is paid. */
+    private static boolean inRange(ServerPlayer p, CompoundTag r) {
+        BlockPos pos = BlockPos.of(r.getLong("pos"));
+        return r.getLong("until") > p.server.overworld().getGameTime()
+                && r.getString("dim").equals(p.level().dimension().location().toString())
+                && p.blockPosition().closerThan(pos, 48) && p.level().getBlockState(pos).is(BlockPhone.ROUTER.get());
+    }
+
+    private static String key(CompoundTag r) { return r.getString("dim") + "|" + r.getLong("pos"); }
+
+    private static boolean joined(CompoundTag u, CompoundTag r) {
+        String pass = r.getString("pass");
+        return pass.isEmpty() || u.getCompound("joined").getString(key(r)).equals(pass);
+    }
+
+    private static void remember(CompoundTag u, CompoundTag r, String pass) {
+        CompoundTag j = u.getCompound("joined");
+        j.putString(key(r), pass);
+        u.put("joined", j);
+    }
+
+    private static boolean mobile(MinecraftServer server, CompoundTag u) {
+        return u.getBoolean("data") && active(server, u);
+    }
+
+    /** Whether this phone, carried by this player, is online. */
+    private static boolean wifi(ServerPlayer p, UUID phone) {
+        if (phone == null) return false;
         PhoneData d = PhoneData.get(p.server);
-        long now = p.server.overworld().getGameTime();
+        CompoundTag u = d.user(phone);
+        if (mobile(p.server, u)) return true;
+        if (u.getBoolean("wifiOff")) return false;
         for (int i = 0; i < d.routers.size(); i++) {
             CompoundTag r = d.routers.getCompound(i);
-            BlockPos pos = BlockPos.of(r.getLong("pos"));
-            if (r.getLong("until") > now && r.getString("dim").equals(p.level().dimension().location().toString())
-                    && p.blockPosition().closerThan(pos, 48) && p.level().getBlockState(pos).is(BlockPhone.ROUTER.get()))
-                return true;
+            if (inRange(p, r) && joined(u, r)) return true;
         }
         return false;
+    }
+
+    private static ListTag networks(ServerPlayer p, PhoneData d, CompoundTag u) {
+        ListTag out = new ListTag();
+        for (int i = 0; i < d.routers.size() && out.size() < 6; i++) {
+            CompoundTag r = d.routers.getCompound(i);
+            if (!inRange(p, r)) continue;
+            CompoundTag t = new CompoundTag();
+            t.putString("key", key(r));
+            t.putString("name", r.getString("name").isEmpty() ? "Wi-Fi" : r.getString("name"));
+            t.putBoolean("locked", !r.getString("pass").isEmpty());
+            t.putBoolean("joined", joined(u, r));
+            out.add(t);
+        }
+        return out;
+    }
+
+    private static CompoundTag routerByKey(PhoneData d, String key) {
+        for (int i = 0; i < d.routers.size(); i++)
+            if (key(d.routers.getCompound(i)).equals(key)) return d.routers.getCompound(i);
+        return null;
+    }
+
+    private static boolean take(ServerPlayer p, net.minecraft.world.item.Item item, int cost) {
+        var inv = p.getInventory();
+        int have = 0;
+        for (int i = 0; i < inv.getContainerSize(); i++)
+            if (inv.getItem(i).is(item)) have += inv.getItem(i).getCount();
+        if (have < cost) return false;
+        for (int i = 0; i < inv.getContainerSize() && cost > 0; i++) {
+            ItemStack s = inv.getItem(i);
+            if (!s.is(item)) continue;
+            int n = Math.min(cost, s.getCount());
+            s.shrink(n);
+            cost -= n;
+        }
+        return true;
+    }
+
+    private record Drop(FallingBlockEntity entity, int deal) { }
+    private static final List<Drop> DROPS = new ArrayList<>();
+
+    private static void buy(ServerPlayer p, int deal) {
+        if (deal < 0 || deal >= Shop.DEALS.length) return;
+        int price = Shop.DEALS[deal].price();
+        if (!take(p, Items.IRON_INGOT, price)) { alert(p, "DropShop", "You need " + price + " iron ingots"); return; }
+        var level = p.serverLevel();
+        BlockPos start = p.blockPosition().relative(p.getDirection(), 2);
+        if (!level.getBlockState(start).isAir() || !level.getBlockState(start.above()).isAir()) start = p.blockPosition();
+        start = start.above();
+        for (int i = 0; i < 30 && start.getY() < level.getMaxBuildHeight() - 1 && level.getBlockState(start.above()).isAir(); i++)
+            start = start.above();
+        FallingBlockEntity crate = FallingBlockEntity.fall(level, start,
+                BlockPhone.CRATE.get().defaultBlockState().setValue(CrateBlock.DEAL, deal));
+        crate.dropItem = false;
+        DROPS.add(new Drop(crate, deal));
+        alert(p, "DropShop", "Look up! Your crate is coming");
+    }
+
+    /** A crate that could not land as a block just spills its items. */
+    private static void checkDrops() {
+        DROPS.removeIf(drop -> {
+            FallingBlockEntity e = drop.entity();
+            if (!e.isRemoved()) return false;
+            if (!e.level().getBlockState(e.blockPosition()).is(BlockPhone.CRATE.get()))
+                net.minecraft.world.level.block.Block.popResource(e.level(), e.blockPosition(), CrateBlock.contents(drop.deal()));
+            return true;
+        });
     }
 
     /** A router block the player is standing next to, or null. */
@@ -74,17 +168,7 @@ public final class PhoneServer {
         BlockPos pos = nearRouter(p);
         if (pos == null) { alert(p, "Wi-Fi", "Stand next to your router"); return; }
         int cost = year ? 20 : 3;
-        int iron = 0;
-        for (int i = 0; i < p.getInventory().getContainerSize(); i++)
-            if (p.getInventory().getItem(i).is(Items.IRON_INGOT)) iron += p.getInventory().getItem(i).getCount();
-        if (iron < cost) { alert(p, "Wi-Fi", "You need " + cost + " iron ingots"); return; }
-        for (int i = 0; i < p.getInventory().getContainerSize() && cost > 0; i++) {
-            ItemStack s = p.getInventory().getItem(i);
-            if (!s.is(Items.IRON_INGOT)) continue;
-            int take = Math.min(cost, s.getCount());
-            s.shrink(take);
-            cost -= take;
-        }
+        if (!take(p, Items.IRON_INGOT, cost)) { alert(p, "Wi-Fi", "You need " + cost + " iron ingots"); return; }
         CompoundTag r = router(d, p, pos);
         if (r == null) {
             r = new CompoundTag();
@@ -92,13 +176,17 @@ public final class PhoneServer {
             r.putLong("pos", pos.asLong());
             d.routers.add(r);
         }
+        if (r.getString("owner").isEmpty()) {
+            r.putString("owner", p.getUUID().toString());
+            r.putString("name", p.getGameProfile().getName() + "'s Wi-Fi");
+        }
         long from = Math.max(r.getLong("until"), p.server.overworld().getGameTime()); // extends a running plan
         r.putLong("until", from + (year ? 365 : 30) * 24000L);
     }
     private static final Map<UUID, Integer> FAILS = new HashMap<>();
     private static final Map<UUID, Long> WAIT = new HashMap<>();
 
-    static void reset() { ONLINE.clear(); MATCHES.clear(); CALLS.clear(); UNLOCKED.clear(); ACTIVE.clear(); FAILS.clear(); WAIT.clear(); }
+    static void reset() { DROPS.clear(); ONLINE.clear(); MATCHES.clear(); CALLS.clear(); UNLOCKED.clear(); ACTIVE.clear(); FAILS.clear(); WAIT.clear(); }
 
     static void logout(Player p) {
         if (p instanceof ServerPlayer sp) hangUp(sp);
@@ -175,7 +263,7 @@ public final class PhoneServer {
         PhoneData d = PhoneData.get(p.server);
         CompoundTag u = d.user(me);
         ListTag notes = PhoneData.list(u, "notes");
-        boolean online = wifi(p);
+        boolean online = wifi(p, me);
         for (int i = notes.size() - 1; i >= 0; i--) {
             CompoundTag stored = notes.getCompound(i);
             if (!stored.getBoolean("unsent") || (!online && !stored.getString("title").equals("Plan expired"))) continue;
@@ -188,19 +276,17 @@ public final class PhoneServer {
         }
     }
 
-    private static void pay(ServerPlayer p, CompoundTag u, String carrier) {
+    private static void pay(ServerPlayer p, CompoundTag u, String carrier, boolean data) {
         if (!List.of("telus", "bell", "rogers").contains(carrier)) return;
-        if (active(p.server, u) && carrier.equals(u.getString("carrier"))) return;
-        for (int i = 0; i < p.getInventory().getContainerSize(); i++) {
-            ItemStack s = p.getInventory().getItem(i);
-            if (!s.is(Items.IRON_INGOT)) continue;
-            s.shrink(1);
-            u.putString("carrier", carrier);
-            u.putLong("paidUntil", p.server.overworld().getGameTime() + PLAN);
-            u.remove("warned");
+        if (active(p.server, u) && carrier.equals(u.getString("carrier")) && u.getBoolean("data") == data) return;
+        if (!take(p, data ? Items.DIAMOND : Items.IRON_INGOT, 1)) {
+            alert(p, "Plan", data ? "You need 1 diamond" : "You need 1 iron ingot");
             return;
         }
-        alert(p, "Plan", "You need 1 iron ingot");
+        u.putString("carrier", carrier);
+        u.putBoolean("data", data);
+        u.putLong("paidUntil", p.server.overworld().getGameTime() + PLAN);
+        u.remove("warned");
     }
 
     /** The phone with this number, or null. */
@@ -214,6 +300,7 @@ public final class PhoneServer {
     /** Hang up or close the screen when a phone leaves someone's pockets. */
     static void tick(MinecraftServer server) {
         if (++ticks % 10 != 0) return;
+        checkDrops();
         for (ServerPlayer p : server.getPlayerList().getPlayers()) {
             for (ItemStack stack : phones(p)) {
                 UUID id = stack.get(BlockPhone.PHONE_ID.get());
@@ -223,16 +310,16 @@ public final class PhoneServer {
                 if (!u.contains("carrier") || u.getBoolean("warned") || active(server, u)) continue;
                 u.putBoolean("warned", true);
                 d.setDirty();
-                notify(server, id, "Plan expired", "Pay 1 iron to make calls");
+                notify(server, id, "Plan expired", "Renew in your carrier app");
             }
             Call c = CALLS.get(p.getUUID());
             if (c != null) {
                 UUID mine = p.getUUID().equals(c.caller) ? c.callerPhone : c.calleePhone;
-                if (!carries(p, mine) || !wifi(p)) hangUp(p);
+                if (!carries(p, mine) || !wifi(p, mine)) hangUp(p);
             }
             UUID open = ACTIVE.get(p.getUUID());
             if (open != null && carries(p, open)) {
-                boolean online = wifi(p);
+                boolean online = wifi(p, open);
                 if (!Boolean.valueOf(online).equals(ONLINE.put(p.getUUID(), online))) {
                     sendState(p, false);
                     if (online) deliver(p);
@@ -260,7 +347,10 @@ public final class PhoneServer {
         s.putString("name", phoneName(d, me));
         s.putString("id", me.toString());
         s.putString("number", u.getString("number"));
-        s.putBoolean("wifi", wifi(p));
+        s.putBoolean("wifi", wifi(p, me));
+        s.putBoolean("data", mobile(p.server, u));
+        s.putBoolean("wifiOff", u.getBoolean("wifiOff"));
+        s.put("networks", networks(p, d, u));
         BlockPos near = nearRouter(p);
         CompoundTag r = near == null ? null : router(d, p, near);
         long wifiLeft = r == null ? 0 : r.getLong("until") - p.server.overworld().getGameTime();
@@ -329,7 +419,7 @@ public final class PhoneServer {
         while (notes.size() > 12) notes.remove(notes.size() - 1);
         d.setDirty();
         ServerPlayer p = holder(server, phone);
-        if (p == null || (!title.equals("Plan expired") && !wifi(p))) {
+        if (p == null || (!title.equals("Plan expired") && !wifi(p, phone))) {
             notes.getCompound(0).putBoolean("unsent", true); // shown once the phone is online
             return;
         }
@@ -374,7 +464,7 @@ public final class PhoneServer {
         PhoneData d = PhoneData.get(server);
         CompoundTag u = d.user(me);
         String name = phoneName(d, me);
-        if (NEEDS_WIFI.contains(kind) && !wifi(p)
+        if (NEEDS_WIFI.contains(kind) && !wifi(p, me)
                 && !(kind.equals("install") && List.of("telus", "bell", "rogers").contains(in.getString("app")))) {
             alert(p, "No Wi-Fi", "Get near a working router");
             return;
@@ -403,12 +493,34 @@ public final class PhoneServer {
             case "wallpaperPhoto" -> { if (owns(u, "photos", in.getString("image"))) u.putString("wallpaperImage", in.getString("image")); }
             case "install" -> {
                 String app = in.getString("app");
-                if (List.of("snake", "2048", "tictactoe", "blink", "gram", "chess", "checkers", "connect4", "telus", "bell", "rogers").contains(app) && !u.getString("apps").contains(app))
+                if (List.of("snake", "2048", "tictactoe", "blink", "gram", "chess", "checkers", "connect4", "telus", "bell", "rogers", "shop").contains(app) && !u.getString("apps").contains(app))
                     u.putString("apps", u.getString("apps") + app + ",");
             }
             case "uninstall" -> u.putString("apps", u.getString("apps").replace(in.getString("app") + ",", ""));
             case "wifi" -> payWifi(p, d, in.getBoolean("year"));
-            case "pay" -> pay(p, u, in.getString("carrier"));
+            case "pay" -> pay(p, u, in.getString("carrier"), in.getBoolean("data"));
+            case "buy" -> { if (u.getString("apps").contains("shop")) buy(p, in.getInt("deal")); }
+            case "wifiOn" -> u.putBoolean("wifiOff", !in.getBoolean("on"));
+            case "join" -> {
+                CompoundTag r = routerByKey(d, in.getString("key"));
+                if (r == null || !inRange(p, r)) return;
+                if (!r.getString("pass").equals(in.getString("pass"))) { alert(p, "Wi-Fi", "Wrong password"); return; }
+                remember(u, r, r.getString("pass"));
+            }
+            case "forget" -> u.getCompound("joined").remove(in.getString("key"));
+            case "wifiPass" -> {
+                BlockPos pos = nearRouter(p);
+                CompoundTag r = pos == null ? null : router(d, p, pos);
+                if (r == null || !r.getString("owner").equals(p.getUUID().toString())) {
+                    alert(p, "Wi-Fi", "Only the router's owner can do that");
+                    return;
+                }
+                String pass = in.getString("text");
+                if (pass.length() > 16) return;
+                r.putString("pass", pass);
+                remember(u, r, pass);
+                alert(p, "Wi-Fi", pass.isEmpty() ? "Password removed" : "Password saved");
+            }
             case "number" -> {
                 String number = in.getString("number");
                 if (!active(server, u) || !u.getString("number").isEmpty() || !number.matches("\\d{10}")) return;
@@ -586,7 +698,7 @@ public final class PhoneServer {
                 }
                 UUID to = byNumber(d, in.getString("number"));
                 if (to == null || !active(server, d.user(to))) alert(p, "Phone", "Number not in service");
-                else if (holder(server, to) == null || !wifi(holder(server, to))) alert(p, "Phone", "They have no Wi-Fi");
+                else if (holder(server, to) == null || !wifi(holder(server, to), to)) alert(p, "Phone", "They have no Wi-Fi");
                 else call(p, me, to, in.getBoolean("video"));
             }
             default -> { return; }

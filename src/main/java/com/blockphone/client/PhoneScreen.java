@@ -35,7 +35,8 @@ public class PhoneScreen extends Screen {
     private static final String[][] GAMES = {{"snake", "Snake"}, {"2048", "2048"}, {"tictactoe", "XO"}};
     private static final String[][] APPS = {{"blink", "Blink"}, {"gram", "Blockgram"}, GAMES[0], GAMES[1], GAMES[2],
             {"chess", "Chess"}, {"checkers", "Checkers"}, {"connect4", "Connect 4"},
-            {"telus", "Telus"}, {"bell", "Bell"}, {"rogers", "Rogers"}};
+            {"telus", "Telus"}, {"bell", "Bell"}, {"rogers", "Rogers"},
+            {"shop", "DropShop"}};
     private static final String[] LEVELS = {"Super Easy", "Easy", "Medium", "Hard", "Super Hard"};
     private static final int[] FILTERS = {0, 0x40FF8800, 0x400066FF, 0x40FF44AA, 0x80000018};
     private static final String[] FILTER_NAMES = {"None", "Warm", "Cool", "Pink", "Night"};
@@ -64,7 +65,8 @@ public class PhoneScreen extends Screen {
     private float drag, down;
     private boolean fromBottom;
     private Hit pressed;
-    private String dial = "", msgChat = "", matchId = "";
+    private String dial = "", msgChat = "", matchId = "", entry = "", netKey = "";
+    private int scroll;
     private Board board;
     private CompletableFuture<Integer> thinking;
     private int level, selected = -1, zoom = 2;
@@ -193,6 +195,8 @@ public class PhoneScreen extends Screen {
         subPage("");
         dial = "";
         msgChat = "";
+        entry = "";
+        scroll = 0;
         board = null;
         thinking = null;
         group.clear();
@@ -473,6 +477,7 @@ public class PhoneScreen extends Screen {
             case "chess", "checkers", "connect4", "tictactoe" -> boardApp();
             case "messages" -> messages();
             case "map" -> mapApp();
+            case "shop" -> shop();
             case "game" -> game.render(g, font, 6, 40);
         }
         g.pose().popPose();
@@ -480,7 +485,7 @@ public class PhoneScreen extends Screen {
 
     private boolean needsWifi() {
         if (app.equals("phone")) return callState.equals("none");
-        return app.equals("blink") || app.equals("gram") || app.equals("messages")
+        return app.equals("shop") || app.equals("blink") || app.equals("gram") || app.equals("messages")
                 || page.equals("online") || page.equals("match");
     }
 
@@ -552,6 +557,10 @@ public class PhoneScreen extends Screen {
     private void carrier() {
         String name = app.substring(0, 1).toUpperCase() + app.substring(1);
         if (page.equals("wifi")) { wifiPage(); return; }
+        if (page.equals("setpass")) {
+            entryPage("Set Password", "Save", "wifi", () -> send("wifiPass", tag("text", entry)));
+            return;
+        }
         if (!page.equals("number")) {
             title(name);
             row(42, "Phone Number", ">", () -> subPage("number"));
@@ -564,10 +573,13 @@ public class PhoneScreen extends Screen {
         String number = state.getString("number");
         center(here ? "Active: " + state.getInt("days") + " days left" : "1 iron every 30 days", W / 2f, 38, ink(), 0.75f);
         if (!here) {
-            button(26, 52, 80, 18, "Pay 1 iron", BLUE, () -> send("pay", tag("carrier", app)));
-            if (!number.isEmpty()) center("Your number: " + pretty(number), W / 2f, 80, GREY, 0.7f);
+            button(26, 50, 80, 18, "Pay 1 iron", BLUE, () -> send("pay", tag("carrier", app)));
+            button(10, 74, 112, 18, "+ Wi-Fi: 1 diamond", GREEN, this::payData);
+            if (!number.isEmpty()) center("Your number: " + pretty(number), W / 2f, 102, GREY, 0.7f);
         } else if (!number.isEmpty()) {
             center(pretty(number), W / 2f, 60, ink(), 1.2f);
+            if (state.getBoolean("data")) center("Includes mobile internet", W / 2f, 80, GREY, 0.7f);
+            else button(10, 82, 112, 18, "Add Wi-Fi: 1 diamond", GREEN, this::payData);
         } else {
             center("Choose a 10-digit number", W / 2f, 54, GREY, 0.7f);
             center(pretty(dial), W / 2f, 70, ink(), 1.1f);
@@ -577,6 +589,12 @@ public class PhoneScreen extends Screen {
                 if (dial.length() == 10) send("number", tag("number", dial));
             });
         }
+    }
+
+    private void payData() {
+        CompoundTag t = tag("carrier", app);
+        t.putBoolean("data", true);
+        send("pay", t);
     }
 
     private void wifiPage() {
@@ -596,7 +614,8 @@ public class PhoneScreen extends Screen {
             t.putBoolean("year", true);
             send("wifi", t);
         });
-        center("Range: 48 blocks", W / 2f, 126, GREY, 0.7f);
+        button(10, 122, 112, 20, "Set Password", GREY, () -> { subPage("setpass"); entry = ""; });
+        center("Range: 48 blocks", W / 2f, 150, GREY, 0.7f);
     }
 
     // ---------------------------------------------------------------- camera and photos
@@ -671,14 +690,94 @@ public class PhoneScreen extends Screen {
             case "passcode" -> passcodeSettings();
             case "display" -> displaySettings();
             case "name" -> nameSettings();
+            case "wifi" -> wifiSettings();
+            case "wifipass" -> entryPage("Password", "Join", "wifi", () -> {
+                CompoundTag t = tag("key", netKey);
+                t.putString("pass", entry);
+                send("join", t);
+            });
             default -> {
                 title("Settings");
                 row(42, "Wallpaper", ">", () -> subPage("wallpaper"));
                 row(63, "Passcode", ">", () -> subPage("passcode"));
                 row(84, "Display & Brightness", ">", () -> subPage("display"));
+                row(126, "Wi-Fi", state.getBoolean("wifiOff") ? "Off" : ">", () -> { subPage("wifi"); send("refresh"); });
                 row(105, "Phone Name", ">", () -> { subPage("name"); newName = state.getString("name"); });
             }
         }
+    }
+
+    private void wifiSettings() {
+        back(() -> subPage(""));
+        text("Wi-Fi", 42, 19);
+        boolean on = !state.getBoolean("wifiOff");
+        row(36, "Wi-Fi", "", () -> {});
+        round(96, 40, 26, 14, 7, on ? GREEN : GREY);
+        round(on ? 109 : 97, 41, 12, 12, 6, 0xFFFFFFFF);
+        hit(90, 36, 36, 20, () -> {
+            CompoundTag t = new CompoundTag();
+            t.putBoolean("on", !on);
+            send("wifiOn", t);
+        });
+        if (state.getBoolean("data")) text("Using your mobile plan", 8, 60, GREY, 0.65f);
+        if (!on) return;
+        text("Networks", 8, 72, GREY, 0.7f);
+        ListTag nets = list("networks");
+        for (int i = 0; i < nets.size(); i++) {
+            CompoundTag n = nets.getCompound(i);
+            boolean joined = n.getBoolean("joined"), locked = n.getBoolean("locked");
+            String key = n.getString("key");
+            String mark = joined ? (locked ? "Forget \u2714" : "\u2714") : "Locked";
+            row(82 + i * 21, font.plainSubstrByWidth(n.getString("name"), 80), mark, () -> {
+                if (joined && locked) send("forget", tag("key", key));
+                else if (!joined) { subPage("wifipass"); netKey = key; entry = ""; }
+            });
+        }
+        if (nets.isEmpty()) text("No networks in range", 8, 86);
+    }
+
+    private void entryPage(String heading, String action, String returnTo, Runnable done) {
+        back(() -> subPage(returnTo));
+        text(heading, 42, 19);
+        round(5, 40, W - 10, 18, 6, card());
+        text(entry + "_", 11, 46, ink(), 0.75f);
+        center("Type on your keyboard", W / 2f, 62, GREY, 0.65f);
+        button(36, 76, 60, 17, action, BLUE, () -> {
+            done.run();
+            entry = "";
+            subPage(returnTo);
+        });
+    }
+
+    private void shop() {
+        title("DropShop");
+        text("Prices in iron", 8, 34, GREY, 0.65f);
+        int shown = 6, max = com.blockphone.Shop.DEALS.length - shown;
+        scroll = Math.max(0, Math.min(scroll, max * 31));
+        int first = scroll / 31;
+        for (int i = 0; i < shown; i++) {
+            int n = first + i, y = 44 + i * 31;
+            var deal = com.blockphone.Shop.DEALS[n];
+            var stack = com.blockphone.CrateBlock.contents(n);
+            round(4, y, W - 8, 29, 8, card());
+            g.renderItem(stack, 9, y + 6);
+            text(font.plainSubstrByWidth(deal.count() + "x " + stack.getHoverName().getString(), 80), 29, y + 6);
+            text(deal.price() + " iron", 29, y + 18, GREY, 0.65f);
+            button(96, y + 8, 28, 14, "Buy", 0xFFFF9500, () -> {
+                CompoundTag t = new CompoundTag();
+                t.putInt("deal", n);
+                send("buy", t);
+            });
+        }
+        round(W - 3, 44 + first * 120 / max, 2, 65, 1, GREY); // scroll bar
+    }
+
+    private boolean typingPass() { return page.equals("wifipass") || page.equals("setpass"); }
+
+    @Override
+    public boolean mouseScrolled(double mx, double my, double sx, double sy) {
+        if (app.equals("shop")) scroll -= (int) Math.signum(sy) * 31;
+        return true;
     }
 
     private void nameSettings() {
@@ -1349,6 +1448,14 @@ public class PhoneScreen extends Screen {
     public boolean mouseDragged(double mx, double my, int button, double dx, double dy) {
         if (dragStart < 0) return true;
         float moved = (float) ((dragStart - my) / scale);
+        if (app.equals("shop") && !fromBottom && !state.getBoolean("locked")) {
+            if (Math.abs(moved) > 8) pressed = null;
+            if (Math.abs(moved) >= 20) {
+                scroll += moved > 0 ? 31 : -31;
+                dragStart = my;
+            }
+            return true;
+        }
         drag = fromBottom || state.getBoolean("locked") ? Math.max(0, moved) : 0;
         down = Math.max(0, -moved);
         return true;
@@ -1383,7 +1490,8 @@ public class PhoneScreen extends Screen {
         boolean naming = app.equals("settings") && page.equals("name");
         if (naming && key == GLFW.GLFW_KEY_ENTER) saveName();
         if (key == GLFW.GLFW_KEY_BACKSPACE) {
-            if (naming && !newName.isEmpty()) newName = newName.substring(0, newName.length() - 1);
+            if (typingPass() && !entry.isEmpty()) entry = entry.substring(0, entry.length() - 1);
+            else if (naming && !newName.isEmpty()) newName = newName.substring(0, newName.length() - 1);
             else if ((chatWith != null || !msgChat.isEmpty()) && !draft.isEmpty()) draft = draft.substring(0, draft.length() - 1);
             else if (!picked.isEmpty() && !caption.isEmpty()) caption = caption.substring(0, caption.length() - 1);
             else if ((app.equals("phone") || app.equals("telus") || app.equals("bell") || app.equals("rogers"))
@@ -1412,6 +1520,7 @@ public class PhoneScreen extends Screen {
     public boolean charTyped(char c, int mods) {
         if (!StringUtil.isAllowedChatCharacter(c)) return true;
         if (app.equals("settings") && page.equals("name") && newName.length() < 16) newName += c;
+        if (typingPass() && entry.length() < 16) entry += c;
         if (!picked.isEmpty() && caption.length() < 40) caption += c;
         if (chatWith != null && draft.length() < 40) draft += c;
         if (!msgChat.isEmpty() && draft.length() < 80) draft += c;

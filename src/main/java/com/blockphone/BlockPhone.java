@@ -33,6 +33,10 @@ public class BlockPhone {
             BLOCKS.registerSimpleBlock("router", net.minecraft.world.level.block.state.BlockBehaviour.Properties.of().strength(1.5f));
     public static final DeferredItem<net.minecraft.world.item.BlockItem> ROUTER_ITEM = ITEMS.registerSimpleBlockItem(ROUTER);
 
+    public static final net.neoforged.neoforge.registries.DeferredBlock<CrateBlock> CRATE = BLOCKS.register("crate",
+            () -> new CrateBlock(net.minecraft.world.level.block.state.BlockBehaviour.Properties.of().strength(1f)
+                    .sound(net.minecraft.world.level.block.SoundType.WOOD)));
+
     public static final DeferredRegister<DataComponentType<?>> COMPONENTS =
             DeferredRegister.create(Registries.DATA_COMPONENT_TYPE, ID);
     /** Which phone this item is. Everything on the phone is stored under this id. */
